@@ -3,7 +3,7 @@ import type { MinutesRecord, TranscriptSegment } from '../../shared/types';
 export type MinutesExportFormat = 'md' | 'txt' | 'json';
 type SubtitleFormat = 'srt' | 'vtt';
 export type TranscriptExportFormat = 'md' | 'txt' | SubtitleFormat;
-type RecordingDuration = { id: string; durationSeconds?: number };
+type RecordingDuration = { id: string; createdAt?: number; durationSeconds?: number };
 export type MinutesExportMetadata = Pick<MinutesRecord, 'action' | 'targetLanguage' | 'style'> &
   Partial<Pick<MinutesRecord, 'id' | 'meetingId' | 'createdAt'>>;
 
@@ -93,6 +93,9 @@ function buildSubtitles(
   recordings: RecordingDuration[],
 ): string {
   const groups = new Map<string | undefined, TranscriptSegment[]>();
+  for (const recording of [...recordings].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))) {
+    groups.set(recording.id, []);
+  }
   for (const segment of segments) {
     const group = groups.get(segment.recordingId);
     if (group) group.push(segment);
@@ -124,6 +127,8 @@ function buildSubtitles(
       })
       .filter((cue) => Number.isFinite(cue.start) && (cue.text || cue.translation))
       .sort((a, b) => a.start - b.start);
+    const duration = recordingId ? durations.get(recordingId) : undefined;
+    const durationMs = duration && duration > 0 ? Math.round(duration * 1000) : undefined;
     let groupEnd = 0;
     let next = 0;
     for (const cue of sorted) {
@@ -132,10 +137,12 @@ function buildSubtitles(
         6000,
         Math.max(1000, Array.from(cue.text || cue.translation).length * 70),
       );
-      const end =
+      const rawEnd =
         Number.isFinite(cue.end) && cue.end > cue.start
           ? cue.end
           : Math.min(cue.start + estimatedDuration, sorted[next]?.start ?? Infinity);
+      const end =
+        durationMs !== undefined && cue.start < durationMs ? Math.min(durationMs, rawEnd) : rawEnd;
       const timing = `${formatSubtitleTimestamp(offset + cue.start, format)} --> ${formatSubtitleTimestamp(offset + end, format)}`;
       const lines = [cue.text, cue.translation].filter(Boolean).join('\n');
       const rawContent = cue.speaker ? `${cue.speaker}：${lines}` : lines;
@@ -148,8 +155,7 @@ function buildSubtitles(
       );
       groupEnd = Math.max(groupEnd, end);
     }
-    const duration = recordingId ? durations.get(recordingId) : undefined;
-    offset += Math.max(groupEnd, Math.round((duration ?? 0) * 1000));
+    offset += durationMs ?? groupEnd;
   }
   const header = format === 'vtt' ? 'WEBVTT\n\n' : '';
   return header + (cues.length ? `${cues.join('\n\n')}\n` : '');

@@ -98,6 +98,9 @@ function initializeSchema(db: DatabaseSync, dbPath: string) {
     ${usageSessionSchema}
     CREATE INDEX IF NOT EXISTS idx_usage_sessions_meeting ON usage_sessions(user_id, meeting_id);
 
+    CREATE TABLE IF NOT EXISTS disabled_pricing (
+      provider TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(provider,model)
+    );
     CREATE TABLE IF NOT EXISTS model_pricing (
       provider TEXT NOT NULL CHECK (provider IN ('openai', 'gemini')),
       model TEXT NOT NULL,
@@ -159,6 +162,8 @@ function initializeSchema(db: DatabaseSync, dbPath: string) {
     db.exec(`
       DELETE FROM model_pricing
         WHERE provider = 'gemini' AND model = 'gemini-2.0-flash' AND is_builtin = 1;
+      CREATE INDEX IF NOT EXISTS idx_usage_events_ended ON usage_events(ended_at, started_at);
+      CREATE INDEX IF NOT EXISTS idx_usage_sessions_ended ON usage_sessions(ended_at, started_at);
       CREATE INDEX IF NOT EXISTS idx_usage_events_unsettled
         ON usage_events(started_at DESC, id DESC)
         WHERE pending_reconciliation = 1 OR pricing_missing = 1;
@@ -174,7 +179,8 @@ function initializeSchema(db: DatabaseSync, dbPath: string) {
     INSERT OR IGNORE INTO model_pricing (
       provider, model, input_per_1m, audio_input_per_1m,
       cached_input_per_1m, output_per_1m, per_minute, updated_at, is_builtin
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+    ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1
+      WHERE NOT EXISTS (SELECT 1 FROM disabled_pricing WHERE provider = ? AND model = ?)
   `);
   for (const item of DEFAULT_MODEL_PRICING) {
     insertPricing.run(
@@ -186,6 +192,8 @@ function initializeSchema(db: DatabaseSync, dbPath: string) {
       item.outputPer1M,
       item.perMinute,
       now,
+      item.provider,
+      item.model,
     );
   }
 

@@ -206,9 +206,7 @@ export function UsageSummaryDialog({
                               {t('{1} 筆待核對', row.pendingCalls)}
                             </small>
                           )}
-                          {row.estimated && !row.pricingMissing && row.pendingCalls === 0 && (
-                            <small className="token-sub">{t('依時長計費')}</small>
-                          )}
+                          {row.estimated && <small className="token-sub">{t('依時長估算')}</small>}
                         </td>
                       </tr>
                     );

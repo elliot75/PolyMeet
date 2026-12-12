@@ -1,0 +1,10 @@
+services:
+  app:
+    networks:
+      - default
+      - frontend
+
+networks:
+  frontend:
+    external: true
+    name: uni-services_frontend

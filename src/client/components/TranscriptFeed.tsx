@@ -16,6 +16,8 @@ import {
   deleteInterimSegment,
   finalizeSegment,
   listSegments,
+  TextConflict,
+  saveSegment,
   MAX_SPEAKER_LABEL_LENGTH,
   normalizeMeetingQuery,
   renameSegmentSpeaker,
@@ -30,7 +32,7 @@ import {
   transcribeSavedRecording,
 } from '../services/fileTranscription';
 import type { Settings } from '../services/settings';
-import type { EditSaveQueue } from '../services/editSaveQueue';
+import type { EditSaveQueue, TextEdit } from '../services/editSaveQueue';
 import { needsTranslation } from '../services/translationQueue';
 import { closeDialogAnimated, isPointerOutsideDialog, openDialogModal } from '../utils/dialog';
 import {
@@ -62,6 +64,7 @@ interface Props {
   ) => void;
   onCloseRecordingTranscription: () => void;
   onTranslate: (segments: TranscriptSegment[]) => void;
+  onRecover: (id: string, saved: TranscriptSegment | undefined, copy: TranscriptSegment) => void;
   onTextChange: (id: string, text: string) => void;
   onFinalizeSegment: (segment: TranscriptSegment) => void;
   onDeleteSegment: (id: string) => void;
@@ -79,7 +82,7 @@ interface Props {
     durationSeconds: number;
   }) => void | Promise<void>;
   onUsageActivity?: (meetingId: string) => void | Promise<void>;
-  editSaves: EditSaveQueue<{ id: string; meetingId: string; text: string }>;
+  editSaves: EditSaveQueue<TextEdit<TranscriptSegment>>;
   settings: Settings;
   locked?: boolean;
 }
@@ -107,6 +110,7 @@ export const TranscriptFeed = memo(function TranscriptFeed({
   onCloseRecordingTranscription,
   onTranslate,
   onTextChange,
+  onRecover,
   onFinalizeSegment,
   onDeleteSegment,
   onSpeakerChange,
@@ -156,7 +160,7 @@ export const TranscriptFeed = memo(function TranscriptFeed({
   const [draftAction, setDraftAction] = useState<string | null>(null);
 
   const flushEdits = useCallback(
-    () => editSaves.flush((edit) => edit.meetingId === meetingId),
+    () => editSaves.flush((edit) => edit.item.meetingId === meetingId),
     [editSaves, meetingId],
   );
 
@@ -377,10 +381,39 @@ export const TranscriptFeed = memo(function TranscriptFeed({
   function edit(segment: TranscriptSegment, text: string) {
     setEditError('');
     onTextChange(segment.id, text);
-    editSaves.schedule(segment.id, { id: segment.id, meetingId, text }, 250, (saved) => {
+    const base = editSaves.get(segment.id)?.base ?? { text: segment.text };
+    const item = { ...segment, text, translation: undefined, translationIsFinal: undefined };
+    editSaves.schedule(segment.id, { item, base }, 250, (saved) => {
+      if (!saved && editSaves.failure(segment.id) instanceof TextConflict) {
+        setEditError('逐字稿已在其他分頁變更或移除，請另存草稿。');
+        return;
+      }
       const message = '無法保存逐字稿修改，請檢查瀏覽器儲存空間。';
       setEditError((error) => (saved ? (error === message ? '' : error) : message));
     });
+  }
+
+  async function recover(segment: TranscriptSegment) {
+    if (draftAction || locked || busy) return;
+    setDraftAction(segment.id);
+    try {
+      const current = (await listSegments(meetingId)).find((s) => s.id === segment.id);
+      const copy = {
+        ...segment,
+        id: crypto.randomUUID(),
+        isFinal: false,
+        translation: undefined,
+        translationIsFinal: undefined,
+      };
+      await saveSegment(copy);
+      editSaves.discard(segment.id);
+      onRecover(segment.id, current, copy);
+      setEditError('');
+    } catch {
+      setEditError('無法保存逐字稿修改，請檢查瀏覽器儲存空間。');
+    } finally {
+      setDraftAction(null);
+    }
   }
 
   async function handleFinalize(segment: TranscriptSegment) {
@@ -388,7 +421,7 @@ export const TranscriptFeed = memo(function TranscriptFeed({
     setDraftAction(segment.id);
     setEditError('');
     try {
-      if (!(await editSaves.flush((edit) => edit.id === segment.id))) {
+      if (!(await editSaves.flush((edit) => edit.item.id === segment.id))) {
         setEditError('無法保存此段修改，請檢查瀏覽器儲存空間後再確認定稿。');
         return;
       }
@@ -421,7 +454,7 @@ export const TranscriptFeed = memo(function TranscriptFeed({
 
   async function translate(items: TranscriptSegment[]) {
     const ids = new Set(items.map(({ id }) => id));
-    if (await editSaves.flush((edit) => ids.has(edit.id))) onTranslate(items);
+    if (await editSaves.flush((edit) => ids.has(edit.item.id))) onTranslate(items);
     else setEditError('無法保存待翻譯的段落，請檢查瀏覽器儲存空間後重試。');
   }
 
@@ -941,6 +974,16 @@ export const TranscriptFeed = memo(function TranscriptFeed({
                     </button>
                   )}
                 </div>
+                {editSaves.failure(segment.id) instanceof TextConflict && (
+                  <button
+                    type="button"
+                    className="secondary small-button"
+                    disabled={!!draftAction || busy || locked}
+                    onClick={() => void recover(segment)}
+                  >
+                    {t('另存逐字稿草稿')}
+                  </button>
+                )}
                 <textarea
                   className="segment-editor"
                   aria-label={t('{1}逐字稿', formatSpeakerLabel(t, segment.speakerLabel))}

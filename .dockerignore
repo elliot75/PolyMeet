@@ -5,3 +5,11 @@ dist
 npm-debug.log*
 .DS_Store
 tests
+.env.*
+data
+*.sqlite*
+.claude
+.codex
+.github
+output
+docs

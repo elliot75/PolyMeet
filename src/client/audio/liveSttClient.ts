@@ -1,3 +1,4 @@
+import { usageTitle } from '../../shared/protocol';
 import { workspaceAccountId } from '../services/workspaceSession';
 import type { SttClientMessage, SttServerEvent, SttStart } from '../../shared/protocol';
 import { usesManualCommit } from '../../shared/models';
@@ -72,8 +73,8 @@ export class LiveSttClient {
       this.committed = this.committed.filter((batch) => throughEnd(batch.messages));
       throughEnd(this.sent);
     } else if (this.committed.length) {
-      // Older servers omit offsets. The closed batches can include noise that produced no final.
-      acknowledged = this.committed.splice(0).flatMap((batch) => batch.messages);
+      // Without offsets, later batches might still contain unconfirmed speech.
+      acknowledged = this.committed.shift()!.messages;
     } else {
       return 0;
     }
@@ -100,7 +101,13 @@ export class LiveSttClient {
     }, READY_TIMEOUT_MS);
     socket.onopen = () => {
       if (!this.stopped && this.socket === socket)
-        socket.send(JSON.stringify({ ...this.start, accountId }));
+        socket.send(
+          JSON.stringify({
+            ...this.start,
+            meetingTitle: usageTitle(this.start.meetingTitle),
+            accountId,
+          }),
+        );
     };
     socket.onmessage = (message) => {
       if (this.socket !== socket) return;
@@ -132,17 +139,28 @@ export class LiveSttClient {
       }
       if (event.type === 'transcript.committed') {
         if (!this.sendsCommit) {
+          const end = event.audioEndMs;
+          const endByte = end === undefined ? undefined : (end * this.start.sampleRate * 2) / 1000;
+          let starts = 0;
+          const boundary = this.sent.findIndex(
+            (item) =>
+              'quiet' in item &&
+              (endByte === undefined
+                ? item.speechStart && ++starts === 2
+                : (item.endByte ?? Infinity) > endByte),
+          );
           this.committed.push({
             id: event.segmentId,
-            messages: this.sent,
+            messages: this.sent.splice(0, boundary < 0 ? this.sent.length : boundary),
           });
-          this.sent = [];
           this.pruneCommittedOverflow();
         } else {
           const batch = this.committed.find((item) => !item.id);
           if (batch) batch.id = event.segmentId;
         }
-        this.awaitingFinal.add(`${this.connectionId}:${event.segmentId}`);
+        const segmentId = this.connectionId + ':' + event.segmentId;
+        this.awaitingFinal.add(segmentId);
+        this.onEvent({ ...event, segmentId, track: this.start.track });
         return;
       }
       if (event.type === 'session.reconnecting') {

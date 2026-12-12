@@ -1,3 +1,8 @@
+import {
+  usageTitle,
+  WORKSPACE_ACCOUNT_HEADER,
+  WORKSPACE_SESSION_HEADER,
+} from '../../shared/protocol';
 import { workspaceFetch } from './workspaceSession';
 import type {
   AuthUser,
@@ -93,8 +98,19 @@ export function loginUser(payload: {
   });
 }
 
-export function logoutUser(): Promise<{ ok: boolean }> {
-  return requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+export async function logoutUser(expectedAccount: string): Promise<void> {
+  const response = await fetch('/api/auth/logout', {
+    method: 'POST',
+    headers: { [WORKSPACE_ACCOUNT_HEADER]: expectedAccount },
+    signal: AbortSignal.timeout(15000),
+  });
+  const state = response.headers.get(WORKSPACE_SESSION_HEADER);
+  if (
+    (response.status === 401 && state === 'expired') ||
+    (response.status === 409 && state === 'changed')
+  )
+    return;
+  if (!response.ok || (await response.json()).ok !== true) throw new Error('logout failed');
 }
 
 export function changeOwnPassword(payload: {
@@ -121,7 +137,7 @@ export function completeUsageSession(payload: {
   return requestJson<{ summary: UsageSessionSummary }>('/api/usage/sessions/complete', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, meetingTitle: usageTitle(payload.meetingTitle) }),
   });
 }
 
@@ -138,7 +154,7 @@ export function renameMeetingUsage(
   return requestJson<{ ok: boolean }>(`/api/usage/meetings/${encodeURIComponent(meetingId)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ meetingTitle }),
+    body: JSON.stringify({ meetingTitle: usageTitle(meetingTitle) ?? '' }),
   });
 }
 
@@ -191,8 +207,11 @@ export function adminResolveUsage(id: string, resolution: UsageResolution) {
   });
 }
 
-export function fetchMyUsage(filters: UsageQueryFilters = {}): Promise<UsageReportResponse> {
-  return requestJson<UsageReportResponse>(`/api/usage/my${buildUsageParams(filters)}`);
+export function fetchMyUsage(
+  filters: UsageQueryFilters = {},
+  signal?: AbortSignal,
+): Promise<UsageReportResponse> {
+  return requestJson<UsageReportResponse>(`/api/usage/my${buildUsageParams(filters)}`, { signal });
 }
 
 export function myUsageCsvUrl(filters: UsageQueryFilters = {}): string {
@@ -238,8 +257,13 @@ export function adminUpdateUser(
   });
 }
 
-export function adminFetchUsage(filters: UsageQueryFilters = {}): Promise<UsageReportResponse> {
-  return requestJson<UsageReportResponse>(`/api/admin/usage${buildUsageParams(filters)}`);
+export function adminFetchUsage(
+  filters: UsageQueryFilters = {},
+  signal?: AbortSignal,
+): Promise<UsageReportResponse> {
+  return requestJson<UsageReportResponse>(`/api/admin/usage${buildUsageParams(filters)}`, {
+    signal,
+  });
 }
 
 export function adminUsageCsvUrl(

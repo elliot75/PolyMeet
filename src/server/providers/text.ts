@@ -4,6 +4,7 @@ import type { ProviderId } from '../../shared/types';
 import type { LunaReasoningEffort } from '../../shared/models';
 
 export interface ProviderTextUsage {
+  tokenBreakdownComplete: boolean;
   inputTokens: number;
   cachedInputTokens: number;
   cacheWriteTokens?: number;
@@ -67,10 +68,15 @@ export async function* generateText(
             };
           }
         ).response?.usage;
-        if (usage) {
+        if (
+          usage &&
+          [usage.input_tokens, usage.output_tokens, usage.total_tokens].some(Number.isFinite)
+        ) {
           const inputTokens = Number(usage.input_tokens) || 0;
           const outputTokens = Number(usage.output_tokens) || 0;
           onUsage?.({
+            tokenBreakdownComplete:
+              Number.isFinite(usage.input_tokens) && Number.isFinite(usage.output_tokens),
             inputTokens,
             cachedInputTokens: Number(usage.input_tokens_details?.cached_tokens) || 0,
             cacheWriteTokens: Number(usage.input_tokens_details?.cache_write_tokens) || 0,
@@ -118,12 +124,22 @@ export async function* generateText(
       finishReason = chunk.candidates?.[0]?.finishReason ?? finishReason;
       if (chunk.text) yield chunk.text;
     }
-    if (latestUsage) {
+    if (
+      latestUsage &&
+      [
+        latestUsage.promptTokenCount,
+        latestUsage.candidatesTokenCount,
+        latestUsage.totalTokenCount,
+      ].some(Number.isFinite)
+    ) {
       const inputTokens = Number(latestUsage.promptTokenCount) || 0;
       const outputTokens =
         (Number(latestUsage.candidatesTokenCount) || 0) +
         (Number(latestUsage.thoughtsTokenCount) || 0);
       onUsage?.({
+        tokenBreakdownComplete:
+          Number.isFinite(latestUsage.promptTokenCount) &&
+          Number.isFinite(latestUsage.candidatesTokenCount),
         inputTokens,
         cachedInputTokens: Number(latestUsage.cachedContentTokenCount) || 0,
         outputTokens,

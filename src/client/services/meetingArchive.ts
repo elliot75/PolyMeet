@@ -15,7 +15,11 @@ export interface MeetingArchiveData {
 
 const signature = new TextEncoder().encode('PolyMeet\n');
 const headerSize = signature.length + 4;
-const MAX_MANIFEST_BYTES = 32 * 1024 * 1024;
+// Accept older oversized exports while keeping a bounded allocation on import.
+export const MAX_MANIFEST_BYTES = 128 * 1024 * 1024;
+export function checkManifestSize(bytes: number) {
+  if (bytes > MAX_MANIFEST_BYTES) throw new Error('備份清單超過 128 MiB，請按會議分別匯出。');
+}
 
 // A versioned JSON manifest is followed by the raw audio bytes in manifest order.
 export function buildMeetingArchive(data: MeetingArchiveData): Blob {
@@ -32,6 +36,7 @@ export function buildMeetingArchive(data: MeetingArchiveData): Blob {
       })),
     }),
   );
+  checkManifestSize(manifest.byteLength);
   const header = new Uint8Array(headerSize);
   header.set(signature);
   new DataView(header.buffer).setUint32(signature.length, manifest.byteLength);
@@ -66,6 +71,24 @@ function isOptionalString(value: unknown): value is string | undefined {
 
 function isOptionalBoolean(value: unknown): value is boolean | undefined {
   return value === undefined || typeof value === 'boolean';
+}
+
+// Earlier workspaces may omit optional notes. Keep incompatible rows out of the UI.
+export function normalizeMeetings(rows: unknown[], onSkipped?: (count: number) => void): Meeting[] {
+  const valid: Meeting[] = [];
+  for (const row of rows) {
+    try {
+      valid.push(
+        parseMeeting(
+          isRecord(row) ? { ...row, notes: row.notes === undefined ? '' : row.notes } : row,
+        ),
+      );
+    } catch {
+      // Leave the original row intact for recovery.
+    }
+  }
+  if (valid.length !== rows.length) onSkipped?.(rows.length - valid.length);
+  return valid;
 }
 
 function parseMeeting(value: unknown): Meeting {
@@ -190,7 +213,8 @@ export async function readMeetingArchive(file: Blob): Promise<MeetingArchiveData
   );
   const manifestSize = new DataView(header.buffer).getUint32(signature.length);
   let audioOffset = headerSize + manifestSize;
-  requireValid(manifestSize <= MAX_MANIFEST_BYTES && audioOffset <= file.size);
+  requireValid(audioOffset <= file.size);
+  checkManifestSize(manifestSize);
   let manifest: unknown;
   try {
     const bytes = await file.slice(headerSize, audioOffset).arrayBuffer();

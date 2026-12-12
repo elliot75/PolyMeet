@@ -1,6 +1,6 @@
 import { formatBillingDate, formatDuration, formatMeetingTitle } from '../i18n/format';
 import { useI18n } from '../i18n/preferences';
-import { useUsageCalendar } from '../services/useUsageCalendar';
+import { useUsageCalendar, useUsageSearch } from '../services/useUsageCalendar';
 import {
   Fragment,
   useCallback,
@@ -36,20 +36,24 @@ export function UsageDashboardDialog({ open, onClose }: { open: boolean; onClose
   const { from, to, preset, setPreset, setDate, ready, timeZone, calendarError } =
     useUsageCalendar(open);
   const [keySource, setKeySource] = useState<KeySource | 'all'>('all');
-  const [search, setSearch] = useState('');
+  const { search, searchInput, setSearchInput } = useUsageSearch();
   const [report, setReport] = useState<UsageReportResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
 
   const reportRequest = useRef(0);
+  const reportAbort = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
     if (!ready) return;
+    reportAbort.current?.abort();
+    const controller = new AbortController();
+    reportAbort.current = controller;
     const request = ++reportRequest.current;
     setLoading(true);
     setError('');
     try {
-      const data = await fetchMyUsage({ from, to, keySource, search });
+      const data = await fetchMyUsage({ from, to, keySource, search }, controller.signal);
       if (request === reportRequest.current) setReport(data);
     } catch (err) {
       if (request === reportRequest.current)
@@ -68,6 +72,7 @@ export function UsageDashboardDialog({ open, onClose }: { open: boolean; onClose
     }
     return () => {
       reportRequest.current += 1;
+      reportAbort.current?.abort();
     };
   }, [open, load]);
 
@@ -219,15 +224,15 @@ export function UsageDashboardDialog({ open, onClose }: { open: boolean; onClose
             <input
               type="search"
               placeholder={t('會議名稱或模型 ID…')}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
             />
           </label>
           <div className="filter-actions">
             <button
               type="button"
               className="secondary small-button"
-              disabled={!ready || loading}
+              disabled={searchInput !== search || !ready || loading}
               onClick={() => void load()}
             >
               <IconRefresh size={14} />
@@ -236,7 +241,9 @@ export function UsageDashboardDialog({ open, onClose }: { open: boolean; onClose
             <button
               type="button"
               className="secondary small-button"
-              disabled={!ready || loading || !report?.dailyMeetings.length}
+              disabled={
+                searchInput !== search || !ready || loading || !report?.dailyMeetings.length
+              }
               onClick={() =>
                 void downloadCsvFromUrl(
                   myUsageCsvUrl({ from, to, keySource, search }),
@@ -423,6 +430,11 @@ export function UsageDashboardDialog({ open, onClose }: { open: boolean; onClose
                                                     {m.pendingCalls === m.calls
                                                       ? t('待確認')
                                                       : formatUsd(m.costUsd)}
+                                                    {m.estimated && (
+                                                      <small className="token-sub">
+                                                        {t('依時長估算')}
+                                                      </small>
+                                                    )}
                                                     {m.pricingMissing && (
                                                       <small className="warn-note">
                                                         {t('未設定費率')}

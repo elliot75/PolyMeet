@@ -5,6 +5,8 @@ import { startLocalAudioMeter, type AudioLevels } from '../audio/localAudioMeter
 import { SegmentTimeline } from '../audio/segmentTimeline';
 import {
   deleteInterimSegment,
+  holdRecordingLock,
+  RecordingDeletedError,
   listRecordings,
   listSegments,
   saveAudioChunk,
@@ -75,6 +77,7 @@ export function useRecordingSession(options: UseRecordingSessionOptions) {
     {},
   );
 
+  const lifetime = useRef(0);
   const recorder = useRef<MediaRecorder | null>(null);
   const recordingSettled = useRef<Promise<boolean> | null>(null);
   const reloadRequested = useRef(false);
@@ -103,6 +106,8 @@ export function useRecordingSession(options: UseRecordingSessionOptions) {
 
   useEffect(() => {
     return () => {
+      lifetime.current++;
+      if (recorder.current && recorder.current.state !== 'inactive') recorder.current.stop();
       flushInterimsRef.current?.();
       flushInterimsRef.current = null;
       void liveCapture.current?.stop().catch(() => {});
@@ -184,6 +189,11 @@ export function useRecordingSession(options: UseRecordingSessionOptions) {
     setLiveStatus('');
     onTranslationStatus('');
     publishLevels({ mic: 0, system: 0 });
+    const generation = lifetime.current;
+    const ensureActive = () => {
+      if (generation !== lifetime.current) throw new DOMException('Workspace closed', 'AbortError');
+    };
+    let releaseLock: (() => void) | undefined;
     let mic: MediaStream | undefined, display: MediaStream | undefined;
     let mixer: AudioContext | undefined, live: LiveCapture | undefined;
     try {
@@ -192,6 +202,8 @@ export function useRecordingSession(options: UseRecordingSessionOptions) {
           video: true,
           audio: { suppressLocalAudioPlayback: false },
         } as DisplayMediaStreamOptions);
+        ensureActive();
+        streams.current = [display];
         if (!display.getAudioTracks().length)
           throw new Error('未選擇可分享的音訊，請重新選擇分頁並啟用分享音訊。');
         display.getVideoTracks().forEach((track) => {
@@ -199,12 +211,14 @@ export function useRecordingSession(options: UseRecordingSessionOptions) {
         });
       }
       mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+      ensureActive();
       streams.current = [mic, ...(display ? [display] : [])];
       let recordingStream = mic;
       if (display) {
         mixer = new AudioContext();
-        if (mixer.state === 'suspended') await mixer.resume();
         mixContext.current = mixer;
+        if (mixer.state === 'suspended') await mixer.resume();
+        ensureActive();
         const merger = mixer.createChannelMerger(2),
           destination = mixer.createMediaStreamDestination();
         mixer.createMediaStreamSource(mic).connect(merger, 0, 0);
@@ -320,7 +334,10 @@ export function useRecordingSession(options: UseRecordingSessionOptions) {
           recordingClockRef.current.pausedAtMs = 0;
         }
       };
+      releaseLock = await holdRecordingLock(meeting.id);
+      ensureActive();
       await saveRecording(saved);
+      ensureActive();
       const usageSessionId = crypto.randomUUID();
       optionsRef.current.onActiveUsageSessionChange?.(usageSessionId);
       if (liveEnabled) {
@@ -369,6 +386,13 @@ export function useRecordingSession(options: UseRecordingSessionOptions) {
                   !event.recoverable
                 )
                   onError(event.message);
+              }
+              if (event.type === 'transcript.committed' && event.track) {
+                timeline.identify(
+                  event.segmentId,
+                  event.track,
+                  Math.max(0, (pausedAt || Date.now()) - startedAt - pausedDuration),
+                );
               }
               if (event.type === 'transcript.interim') {
                 const anchor = timeline.identify(
@@ -432,6 +456,7 @@ export function useRecordingSession(options: UseRecordingSessionOptions) {
             setLiveStatus('即時轉錄無法啟動，本機錄音仍會保存。');
           });
       }
+      ensureActive();
       if (!live) startMeter(mic);
       recorder.current = r;
       let settleRecording: (saved: boolean) => void = () => {};
@@ -450,9 +475,13 @@ export function useRecordingSession(options: UseRecordingSessionOptions) {
         const index = sequence++;
         writes = writes
           .then(() => saveAudioChunk(saved.id, index, e.data))
-          .catch(() => {
+          .catch((error) => {
             failed = true;
-            onError('錄音片段無法保存，請檢查儲存空間。已停止錄音。');
+            onError(
+              error instanceof RecordingDeletedError
+                ? '會議已在其他分頁刪除，錄音已停止。'
+                : '錄音片段無法保存，請檢查儲存空間。已停止錄音。',
+            );
             if (r.state !== 'inactive') r.stop();
           });
       };
@@ -524,6 +553,7 @@ export function useRecordingSession(options: UseRecordingSessionOptions) {
         })()
           .catch(() => onError('無法完成錄音保存，已保存的片段仍可恢復。'))
           .finally(() => {
+            releaseLock?.();
             recorder.current = null;
             settleRecording(savedForReload);
             setSavingRecording(false);
@@ -539,6 +569,7 @@ export function useRecordingSession(options: UseRecordingSessionOptions) {
       setRecording(true);
       setBusy(false);
     } catch (e) {
+      releaseLock?.();
       optionsRef.current.onActiveUsageSessionChange?.(null);
       flushInterimsRef.current = null;
       mic?.getTracks().forEach((t) => t.stop());
@@ -551,6 +582,7 @@ export function useRecordingSession(options: UseRecordingSessionOptions) {
       mixContext.current = null;
       streams.current = [];
       publishLevels({ mic: 0, system: 0 });
+      if (generation !== lifetime.current) return;
       onError(
         e instanceof Error && e.message.startsWith('未選擇')
           ? e.message

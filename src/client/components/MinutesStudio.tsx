@@ -1,8 +1,7 @@
+import { PanelBoundary } from './PanelBoundary';
 import { useI18n } from '../i18n/preferences';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { marked } from 'marked';
-import DOMPurify from 'dompurify';
-import { listMinutes, saveMinutes } from '../db/meetingDb';
+import { lazy, Suspense, memo, useCallback, useEffect, useRef, useState } from 'react';
+import { listMinutes, saveMinutes, TextConflict } from '../db/meetingDb';
 import type {
   MinutesAction,
   MinutesRecord,
@@ -12,13 +11,17 @@ import type {
 import { streamText } from '../services/apiClient';
 import { downloadMinutes } from '../services/exporter';
 import type { Settings } from '../services/settings';
-import type { EditSaveQueue } from '../services/editSaveQueue';
+import type { EditSaveQueue, TextEdit } from '../services/editSaveQueue';
 import { IconCheck, IconCopy, IconDownload, IconSparkles, IconStop } from './Icons';
 
+const MinutesPreview = lazy(() => import('./MinutesPreview'));
+
 export const MinutesStudio = memo(function MinutesStudio({
+  visible,
   meetingId,
   meetingTitle,
   meetingLanguages,
+  checkSource,
   text,
   settings,
   onBusyChange,
@@ -27,9 +30,11 @@ export const MinutesStudio = memo(function MinutesStudio({
   onUsageActivity,
   editSaves,
 }: {
+  visible: boolean;
   meetingId: string;
   meetingTitle: string;
   meetingLanguages: string[];
+  checkSource: () => Promise<boolean>;
   text: string;
   settings: Settings;
   onBusyChange: (busy: boolean) => void;
@@ -44,7 +49,7 @@ export const MinutesStudio = memo(function MinutesStudio({
     durationSeconds: number;
   }) => void | Promise<void>;
   onUsageActivity?: (meetingId: string) => void | Promise<void>;
-  editSaves: EditSaveQueue<MinutesRecord>;
+  editSaves: EditSaveQueue<TextEdit<MinutesRecord>>;
 }) {
   const { t, locale, localize } = useI18n();
   const bilingualLabel = t('雙語對照');
@@ -57,18 +62,21 @@ export const MinutesStudio = memo(function MinutesStudio({
   const [style, setStyle] = useState<MinutesStyle>('standard');
   const [language, setLanguage] = useState(defaultLanguage);
   const [content, setContent] = useState('');
+  const [draftOpen, setDraftOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [preview, setPreview] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [copying, setCopying] = useState(false);
+  const conflict = active && editSaves.failure(active) instanceof TextConflict;
   const [copied, setCopied] = useState(false);
   const saveSequence = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const copyTimerRef = useRef<number | undefined>(undefined);
 
   const flushEdits = useCallback(
-    () => editSaves.flush((record) => record.meetingId === meetingId),
+    () => editSaves.flush(({ item }) => item.meetingId === meetingId),
     [editSaves, meetingId],
   );
   useEffect(
@@ -102,14 +110,12 @@ export const MinutesStudio = memo(function MinutesStudio({
     setCopied(false);
     flushEdits()
       .then(() => listMinutes(meetingId))
-      .then((savedItems) => {
+      .then((items) => {
         if (!mounted) return;
-        const pendingEdits = new Map(editSaves.values().map((item) => [item.id, item]));
-        const items = savedItems.map((item) => pendingEdits.get(item.id) ?? item);
         setRecords(items);
         if (items.length > 0) {
           setActive(items[0].id);
-          setContent(items[0].markdownContent);
+          setContent(editSaves.get(items[0].id)?.item.markdownContent ?? items[0].markdownContent);
           setPreview(true);
         } else {
           setPreview(false);
@@ -123,18 +129,9 @@ export const MinutesStudio = memo(function MinutesStudio({
     };
   }, [meetingId, editSaves, flushEdits]);
 
-  const renderedHtml = useMemo(() => {
-    if (!preview || !content) return '';
-    return DOMPurify.sanitize(marked.parse(content, { async: false }));
-  }, [preview, content]);
-
   async function generate() {
     if (busy) {
       abortRef.current?.abort();
-      return;
-    }
-    if (!text.trim()) {
-      setError('請先輸入會議筆記或逐字稿。');
       return;
     }
     const controller = new AbortController();
@@ -152,16 +149,26 @@ export const MinutesStudio = memo(function MinutesStudio({
         setError('無法保存目前的會議紀錄修改，請檢查瀏覽器儲存空間後重試。');
         return;
       }
+      if (!(await checkSource())) {
+        setError('會議內容已變更或尚未儲存，請確認後再生成。');
+        return;
+      }
+      if (!text.trim()) {
+        setError('請先輸入會議筆記或逐字稿。');
+        return;
+      }
       controller.signal.throwIfAborted();
       setContent('');
       setActive(null);
       setPreview(false);
+      setDraftOpen(true);
       requestSent = true;
-      await streamText(
+      const finalText = await streamText(
         settings,
         'minutes',
         {
           text,
+          streamDraft: '1',
           action,
           style,
           targetLanguage: language.trim(),
@@ -176,6 +183,10 @@ export const MinutesStudio = memo(function MinutesStudio({
         },
         controller.signal,
       );
+      if (finalText !== undefined) {
+        output = finalText;
+        setContent(output);
+      }
       const endedAt = Date.now();
       const record: MinutesRecord = {
         id: crypto.randomUUID(),
@@ -216,7 +227,8 @@ export const MinutesStudio = memo(function MinutesStudio({
   }
 
   async function saveDraft() {
-    if (busy || active || !content.trim()) return;
+    if (busy || (active && !conflict) || !content.trim()) return;
+    setCopying(true);
     setSaving(true);
     setError('');
     try {
@@ -229,14 +241,23 @@ export const MinutesStudio = memo(function MinutesStudio({
         targetLanguage: language.trim() || defaultLanguage,
         markdownContent: content,
       };
+      const original = records.find((item) => item.id === active);
+      if (original)
+        Object.assign(record, {
+          action: original.action,
+          style: original.style,
+          targetLanguage: original.targetLanguage,
+        });
       await saveMinutes(record);
-      setRecords((old) => [record, ...old]);
+      if (active) editSaves.discard(active);
+      setRecords(await listMinutes(meetingId));
       setActive(record.id);
       setNotice('');
     } catch {
       setError('無法保存會議紀錄，請檢查瀏覽器儲存空間。');
     } finally {
       setSaving(false);
+      setCopying(false);
     }
   }
 
@@ -244,14 +265,28 @@ export const MinutesStudio = memo(function MinutesStudio({
     setContent(value);
     const record = records.find((item) => item.id === active);
     if (!record) return;
+    const base = editSaves.get(record.id)?.base ?? { text: record.markdownContent };
+    if (!value.trim()) {
+      if (editSaves.cancelDelayed(record.id)) {
+        setSaving(false);
+        setRecords((old) =>
+          old.map((r) => (r.id === record.id ? { ...r, markdownContent: base.text } : r)),
+        );
+      }
+      return;
+    }
     const updated = { ...record, markdownContent: value };
-    setRecords((old) => old.map((item) => (item.id === updated.id ? updated : item)));
     const sequence = ++saveSequence.current;
     setSaving(true);
-    editSaves.schedule(updated.id, updated, 250, (saved) => {
-      if (sequence === saveSequence.current) setSaving(false);
-      const message = '無法保存會議紀錄，請檢查瀏覽器儲存空間。';
-      setError((error) => (saved ? (error === message ? '' : error) : message));
+    editSaves.schedule(record.id, { item: updated, base }, 250, (saved) => {
+      if (saved) setRecords((old) => old.map((r) => (r.id === record.id ? updated : r)));
+      if (sequence !== saveSequence.current) return;
+      setSaving(false);
+      setError(
+        saved || editSaves.failure(record.id) instanceof TextConflict
+          ? ''
+          : '無法保存會議紀錄，請檢查瀏覽器儲存空間。',
+      );
     });
   }
 
@@ -282,7 +317,7 @@ export const MinutesStudio = memo(function MinutesStudio({
             <button
               type="button"
               className={action === 'polish' ? 'active' : ''}
-              disabled={busy}
+              disabled={busy || copying}
               aria-pressed={action === 'polish'}
               onClick={() => setAction('polish')}
             >
@@ -291,7 +326,7 @@ export const MinutesStudio = memo(function MinutesStudio({
             <button
               type="button"
               className={action === 'translate_and_polish' ? 'active' : ''}
-              disabled={busy}
+              disabled={busy || copying}
               aria-pressed={action === 'translate_and_polish'}
               onClick={() => setAction('translate_and_polish')}
             >
@@ -346,7 +381,7 @@ export const MinutesStudio = memo(function MinutesStudio({
           <button
             type="button"
             className={busy ? 'record stop' : 'record'}
-            disabled={!busy && !language.trim()}
+            disabled={copying || (!busy && !language.trim())}
             onClick={() => void generate()}
           >
             {busy ? (
@@ -367,13 +402,15 @@ export const MinutesStudio = memo(function MinutesStudio({
               <span>{t('歷史版本（{1}）', records.length)}</span>
               <select
                 value={active ?? ''}
-                disabled={busy}
+                disabled={busy || copying}
                 onChange={(e) => {
                   const record = records.find((item) => item.id === e.target.value);
                   if (record) {
                     void flushEdits();
                     setActive(record.id);
-                    setContent(record.markdownContent);
+                    setContent(
+                      editSaves.get(record.id)?.item.markdownContent ?? record.markdownContent,
+                    );
                     setNotice('');
                   }
                 }}
@@ -405,13 +442,18 @@ export const MinutesStudio = memo(function MinutesStudio({
           {localize(notice)}
         </p>
       )}
+      {conflict && (
+        <p role="alert" className="error">
+          {t('這份紀錄已在其他分頁變更，請將修改另存為版本。')}
+        </p>
+      )}
       {error && (
         <p className="error" role="alert">
           {localize(error)}
         </p>
       )}
 
-      {(content || busy) && (
+      {(active || content || busy || draftOpen) && (
         <div className="minutes-output">
           <div className="minutes-toolbar">
             <div className="segmented-control compact" role="group" aria-label={t('檢視模式')}>
@@ -437,13 +479,32 @@ export const MinutesStudio = memo(function MinutesStudio({
               <span className="save-status" role="status">
                 {busy
                   ? t('生成中…')
-                  : saving
-                    ? t('儲存中…')
-                    : active
-                      ? t('修改自動保存')
-                      : t('未保存草稿')}
+                  : conflict
+                    ? t('未保存草稿')
+                    : saving
+                      ? t('儲存中…')
+                      : active
+                        ? content.trim()
+                          ? t('修改自動保存')
+                          : t('空白內容不會覆蓋已保存的版本')
+                        : t('未保存草稿')}
               </span>
-              {!busy && content && !active && (
+              {!busy &&
+                active &&
+                !content.trim() &&
+                records.some((r) => r.id === active && r.markdownContent) && (
+                  <button
+                    type="button"
+                    className="secondary small-button"
+                    disabled={saving}
+                    onClick={() =>
+                      setContent(records.find((r) => r.id === active)?.markdownContent ?? '')
+                    }
+                  >
+                    {t('還原內容')}
+                  </button>
+                )}
+              {!busy && content.trim() && (!active || conflict) && (
                 <button
                   type="button"
                   className="secondary small-button"
@@ -495,17 +556,29 @@ export const MinutesStudio = memo(function MinutesStudio({
             </div>
           </div>
           {preview ? (
-            <div
-              className="markdown"
-              dangerouslySetInnerHTML={{
-                __html: renderedHtml,
-              }}
-            />
+            visible && (
+              <PanelBoundary
+                fallback={
+                  <>
+                    <p role="alert" className="error">
+                      {t('預覽載入失敗，以下顯示純文字。')}
+                    </p>
+                    <div className="markdown" style={{ whiteSpace: 'pre-wrap' }}>
+                      {content}
+                    </div>
+                  </>
+                }
+              >
+                <Suspense fallback={<div className="markdown">{content}</div>}>
+                  <MinutesPreview content={content} />
+                </Suspense>
+              </PanelBoundary>
+            )
           ) : (
             <textarea
               className="minutes-editor"
               aria-label={t('會議紀錄內容')}
-              disabled={busy}
+              disabled={busy || copying}
               value={content}
               onChange={(e) => edit(e.target.value)}
             />

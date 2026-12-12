@@ -1,7 +1,8 @@
+import { PanelBoundary } from './components/PanelBoundary';
 import { LanguageSelect, useI18n } from './i18n/preferences';
 import type { MessageKey } from './i18n/messages';
 import { formatMeetingTitle } from './i18n/format';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SettingsDialog, type ServerHealth } from './components/SettingsDialog';
 import { MinutesStudio } from './components/MinutesStudio';
 import { RecordingPlayer } from './components/RecordingPlayer';
@@ -13,7 +14,7 @@ import { AuthScreen } from './components/AuthScreen';
 import { CompanyCopyright, CompanyLogo } from './components/CompanyBrand';
 import { UsageSummaryDialog } from './components/UsageSummaryDialog';
 import { UsageDashboardDialog } from './components/UsageDashboardDialog';
-import { AdminDialog } from './components/AdminDialog';
+
 import { ChangePasswordDialog } from './components/ChangePasswordDialog';
 import type { AudioLevels } from './audio/localAudioMeter';
 import { useRecordingSession, type LevelSubscriber } from './hooks/useRecordingSession';
@@ -31,11 +32,14 @@ import type {
 } from '../shared/types';
 import {
   announceSessionChange,
+  lockLogout,
+  pendingLogout,
+  LOGOUT_PENDING,
   bindWorkspaceAccount,
   workspaceAccountId,
   WORKSPACE_SESSION_CHANGED,
 } from './services/workspaceSession';
-import { EditSaveQueue } from './services/editSaveQueue';
+import { EditSaveQueue, type TextEdit } from './services/editSaveQueue';
 import { languageCode, languages } from '../shared/languages';
 import {
   clearSessionSettings,
@@ -56,12 +60,15 @@ import {
   deleteMeeting,
   getPlayableRecordingIds,
   listMeetings,
+  readMinutesSource,
   listRecordings,
   listSegments,
   normalizeMeetingQuery,
-  saveMeeting,
+  persistMeetingEdit,
+  MeetingEditConflict,
   searchMeetingContent,
   setMeetingDbNamespace,
+  storeRecordingDuration,
   subscribeToMeetingContent,
   updateSegmentTranslation,
   updateSegmentText,
@@ -88,10 +95,20 @@ import {
   IconX,
 } from './components/Icons';
 
-interface TranscriptEdit {
-  id: string;
-  meetingId: string;
-  text: string;
+function formatMinutesText(meeting: Meeting | undefined, segments: TranscriptSegment[]) {
+  return [
+    meeting?.notes || '',
+    ...segments
+      .filter((segment) => segment.isFinal)
+      .map((segment) => {
+        const original = `${segment.speakerLabel}: ${segment.text}`;
+        return segment.translation && segment.translationIsFinal !== false
+          ? `${original}\n譯文: ${segment.translation}`
+          : original;
+      }),
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 }
 
 interface TranslationEdit {
@@ -108,6 +125,10 @@ const SEARCH_SOURCE_LABELS: Record<MeetingSearchSource, MessageKey> = {
   translation: '譯文',
   minutes: 'AI 紀錄',
 };
+
+const AdminDialog = lazy(async () => ({
+  default: (await import('./components/AdminDialog')).AdminDialog,
+}));
 
 const WAVE_WEIGHTS = [0.38, 0.68, 0.52, 0.94, 0.8, 0.62, 0.88, 0.48, 0.35];
 
@@ -195,6 +216,7 @@ function WorkspaceApp({
 }) {
   const { t, locale, localize } = useI18n();
   const selectedMeetingKey = `${SELECTED_MEETING_KEY}:${user.id}`;
+  const [skippedMeetings, setSkippedMeetings] = useState(0);
   const [meetings, setMeetings] = useState<Meeting[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [query, setQuery] = useState('');
@@ -246,12 +268,60 @@ function WorkspaceApp({
     pending: number;
     recordedCount: number;
   } | null>(null);
-  const renameUsageTimerRef = useRef<number | undefined>(undefined);
-  const [meetingSaves] = useState(() => new EditSaveQueue<Meeting>(saveMeeting));
-  const [transcriptSaves] = useState(
-    () => new EditSaveQueue<TranscriptEdit>(({ id, text }) => updateSegmentText(id, text)),
+  const titleWrites = useRef(new Map<string, Promise<void>>());
+  const [conflicts, setConflicts] = useState(new Map<string, Meeting>());
+  const meetingBases = useRef(new Map<string, Meeting>());
+  const [meetingSaves] = useState<EditSaveQueue<Meeting>>(
+    () =>
+      new EditSaveQueue<Meeting>(async (next) => {
+        try {
+          const base = meetingBases.current.get(next.id);
+          const merged = await persistMeetingEdit(next, base);
+          // A newer local edit still uses the earlier snapshot. Merge it on its own write.
+          const latest = meetingSaves.get(next.id) === next;
+          meetingBases.current.set(next.id, latest ? merged : next);
+          if (latest) setMeetings((old) => old.map((m) => (m === next ? merged : m)));
+          if (base && base.title !== next.title) {
+            const writes = titleWrites.current;
+            const update = (writes.get(next.id) ?? Promise.resolve())
+              .then(async () => {
+                if (meetingBases.current.get(next.id)?.title !== merged.title) return;
+                await renameMeetingUsage(next.id, merged.title);
+                void refreshMeetingUsage(next.id);
+              })
+              .catch(() => {})
+              .finally(() => {
+                if (writes.get(next.id) === update) writes.delete(next.id);
+              });
+            writes.set(next.id, update);
+          }
+          setConflicts((old) => {
+            if (!old.has(next.id)) return old;
+            const remaining = new Map(old);
+            remaining.delete(next.id);
+            return remaining;
+          });
+        } catch (error) {
+          if (error instanceof MeetingEditConflict)
+            setConflicts((old) => new Map(old).set(next.id, error.current));
+          throw error;
+        }
+      }),
   );
-  const [minutesSaves] = useState(() => new EditSaveQueue<MinutesRecord>(saveMinutes));
+  const [transcriptSaves] = useState(
+    () =>
+      new EditSaveQueue<TextEdit<TranscriptSegment>>(async ({ item, base }) => {
+        await updateSegmentText(item.id, item.text, { meetingId: item.meetingId, text: base.text });
+        base.text = item.text;
+      }),
+  );
+  const [minutesSaves] = useState(
+    () =>
+      new EditSaveQueue<TextEdit<MinutesRecord>>(async ({ item, base }) => {
+        await saveMinutes(item, base.text);
+        base.text = item.markdownContent;
+      }),
+  );
   const [translationSaves] = useState(
     () =>
       new EditSaveQueue<TranslationEdit>(async ({ segment, text, final, signal, onSaved }) => {
@@ -554,8 +624,8 @@ function WorkspaceApp({
       const includes = (id: string) => meetingId === undefined || id === meetingId;
       const results = await Promise.all([
         meetingSaves.flush((item) => includes(item.id)),
-        transcriptSaves.flush((item) => includes(item.meetingId)),
-        minutesSaves.flush((item) => includes(item.meetingId)),
+        transcriptSaves.flush(({ item }) => includes(item.meetingId)),
+        minutesSaves.flush(({ item }) => includes(item.meetingId)),
         translationSaves.flush((item) => includes(item.segment.meetingId)),
       ]);
       return results.every(Boolean);
@@ -589,6 +659,17 @@ function WorkspaceApp({
         (a, b) => a.startedAtMs - b.startedAtMs,
       ),
     ]);
+  }, []);
+
+  const onRecordingDuration = useCallback((id: string, durationSeconds: number) => {
+    setRecordings((old) =>
+      old.map((item) =>
+        item.id === id && item.durationSeconds === undefined ? { ...item, durationSeconds } : item,
+      ),
+    );
+    void storeRecordingDuration(id, durationSeconds).catch(() => {
+      /* Optional metadata for subtitle alignment. */
+    });
   }, []);
 
   const onRecordingsUpdated = useCallback((meetingId: string, updatedRecordings: Recording[]) => {
@@ -672,9 +753,14 @@ function WorkspaceApp({
   useEffect(() => {
     let active = true;
     (async () => {
-      const saved = await listMeetings();
+      let skipped = 0;
+      const saved = await listMeetings((count) => {
+        skipped = count;
+      });
       if (active) {
+        for (const item of saved) meetingBases.current.set(item.id, item);
         setMeetings(saved);
+        setSkippedMeetings(skipped);
         let previous: string | null = null;
         try {
           previous = sessionStorage.getItem(selectedMeetingKey);
@@ -707,21 +793,16 @@ function WorkspaceApp({
         // Some browser configurations disable session storage.
       }
       transcriptSaves
-        .flush((edit) => edit.meetingId === selected)
+        .flush(({ item }) => item.meetingId === selected)
         .then(() => listSegments(selected))
         .then((items) => {
           if (!active) return;
-          const pendingEdits = new Map(
-            transcriptSaves.values().map((edit) => [edit.id, edit.text]),
-          );
-          setSegments(
-            items.map((item) => {
-              const text = pendingEdits.get(item.id);
-              return text === undefined
-                ? item
-                : { ...item, text, translation: undefined, translationIsFinal: undefined };
-            }),
-          );
+          const pending = transcriptSaves
+            .values()
+            .filter(({ item }) => item.meetingId === selected);
+          const rows = new Map(items.map((item) => [item.id, item]));
+          for (const { item } of pending) rows.set(item.id, item);
+          setSegments([...rows.values()]);
         })
         .catch(() => {
           if (active) setError('無法讀取逐字稿。');
@@ -763,7 +844,6 @@ function WorkspaceApp({
     };
     document.addEventListener('visibilitychange', flushOnHide);
     return () => {
-      window.clearTimeout(renameUsageTimerRef.current);
       document.removeEventListener('visibilitychange', flushOnHide);
       void flushAllPendingWrites();
     };
@@ -796,7 +876,7 @@ function WorkspaceApp({
 
   function persist(m: Meeting, immediate = false) {
     meetingSaves.schedule(m.id, m, immediate ? 0 : 180, (saved) => {
-      const message = '無法儲存會議資料，請檢查瀏覽器儲存空間。';
+      const message = '儲存失敗。請先複製編輯內容，再檢查其他分頁的變更及儲存空間。';
       setError((error) => (saved ? (error === message ? '' : error) : message));
     });
   }
@@ -820,15 +900,38 @@ function WorkspaceApp({
     const next = { ...meeting, ...patch };
     setMeetings((old) => old.map((m) => (m.id === selected ? next : m)));
     persist(next, immediate);
-    if (patch.title !== undefined) {
-      const targetMeetingId = meeting.id;
-      const nextTitle = patch.title;
-      window.clearTimeout(renameUsageTimerRef.current);
-      renameUsageTimerRef.current = window.setTimeout(() => {
-        void renameMeetingUsage(targetMeetingId, nextTitle)
-          .then(() => refreshMeetingUsage(targetMeetingId))
-          .catch(() => {});
-      }, 600);
+  }
+
+  async function saveConflictingNotes() {
+    if (!meeting || workspaceLocked) return;
+    const current = conflicts.get(meeting.id);
+    if (!current) return;
+    const copy = {
+      ...meeting,
+      id: crypto.randomUUID(),
+      createdAt: Date.now(),
+      title: t('筆記副本・{1}', meeting.title),
+    };
+    try {
+      await persistMeetingEdit(copy);
+      meetingBases.current.set(copy.id, copy);
+      // A newer edit may already be pending while IndexedDB saves the copy.
+      if (!meetingSaves.values().includes(meeting)) {
+        setMeetings((old) => [copy, ...old]);
+        return;
+      }
+      meetingSaves.discard(meeting.id);
+      meetingBases.current.set(meeting.id, current);
+      setConflicts((old) => {
+        const remaining = new Map(old);
+        remaining.delete(meeting.id);
+        return remaining;
+      });
+      setMeetings((old) => [copy, ...old.map((item) => (item.id === meeting.id ? current : item))]);
+      setError('');
+      if (selectedRef.current === meeting.id) setSelected(copy.id);
+    } catch {
+      setError('無法儲存會議資料，請檢查瀏覽器儲存空間。');
     }
   }
 
@@ -866,23 +969,34 @@ function WorkspaceApp({
     [meeting?.mode, meeting?.sourceLang, meeting?.targetLang],
   );
 
-  const minutesText = useMemo(
-    () =>
-      [
-        meeting?.notes || '',
-        ...segments
-          .filter((segment) => segment.isFinal)
-          .map((segment) => {
-            const original = `${segment.speakerLabel}: ${segment.text}`;
-            return segment.translation && segment.translationIsFinal !== false
-              ? `${original}\n譯文: ${segment.translation}`
-              : original;
-          }),
-      ]
-        .filter(Boolean)
-        .join('\n\n'),
-    [meeting?.notes, segments],
-  );
+  const minutesText = useMemo(() => formatMinutesText(meeting, segments), [meeting, segments]);
+
+  const checkMinutesSource = useCallback(async () => {
+    if (!meeting || !(await flushAllPendingWrites(meeting.id))) return false;
+    const { latest, items } = await readMinutesSource(meeting.id);
+    if (
+      !latest ||
+      selectedRef.current !== meeting.id ||
+      meetingSaves.get(meeting.id) ||
+      transcriptSaves.values().some(({ item }) => item.meetingId === meeting.id)
+    )
+      return false;
+    const changed =
+      latest.title !== meeting.title ||
+      latest.notes !== meeting.notes ||
+      latest.mode !== meeting.mode ||
+      latest.sourceLang !== meeting.sourceLang ||
+      latest.targetLang !== meeting.targetLang;
+    if (changed) {
+      meetingBases.current.set(latest.id, latest);
+      setMeetings((old) => old.map((m) => (m === meeting ? latest : m)));
+    }
+    if (formatMinutesText(latest, items) !== minutesText) {
+      setSegments(items);
+      return false;
+    }
+    return !changed;
+  }, [meeting, minutesText, flushAllPendingWrites, meetingSaves, transcriptSaves]);
 
   const handleTranscriptionSaved = useCallback(
     (sourceRecording: Recording, added: TranscriptSegment[], previous?: TranscriptSegment[]) => {
@@ -906,6 +1020,15 @@ function WorkspaceApp({
     [handleTranslate, recordings, translationSaves],
   );
 
+  const recoverSegment = useCallback(
+    (id: string, current: TranscriptSegment | undefined, copy: TranscriptSegment) => {
+      if (selectedRef.current !== copy.meetingId) return;
+      setSegments((old) =>
+        old.flatMap((item) => (item.id !== id ? [item] : current ? [current, copy] : [copy])),
+      );
+    },
+    [],
+  );
   const handleSegmentTextChange = useCallback(
     (id: string, text: string) => {
       translationQueueRef.current?.remove(id);
@@ -1148,6 +1271,11 @@ function WorkspaceApp({
           )}
         </div>
 
+        {skippedMeetings > 0 && (
+          <p role="alert" className="error">
+            {t('已略過 {1} 場格式不符的會議，原始資料已保留。', skippedMeetings)}
+          </p>
+        )}
         <LocalWorkspace
           user={user}
           selectedMeeting={meeting}
@@ -1155,6 +1283,7 @@ function WorkspaceApp({
           locked={workspaceLocked || savingRecording}
           onBeforeExport={flushAllPendingWrites}
           onImported={(imported) => {
+            for (const item of imported) meetingBases.current.set(item.id, item);
             setMeetings((current) =>
               [...current, ...imported].sort((a, b) => b.createdAt - a.createdAt),
             );
@@ -1163,7 +1292,11 @@ function WorkspaceApp({
           onChangePassword={() => setPasswordDialogOpen(true)}
           onLogout={() => {
             void (async () => {
-              await flushAllPendingWrites().catch(() => {});
+              if (
+                !(await flushAllPendingWrites().catch(() => false)) &&
+                !window.confirm(t('部分編輯尚未儲存，仍要登出嗎？'))
+              )
+                return;
               await onLogout().catch((error: unknown) => {
                 setError(error instanceof Error ? error.message : '無法登出，請稍後再試。');
               });
@@ -1342,8 +1475,9 @@ function WorkspaceApp({
                     await flushAllPendingWrites(meeting.id);
                     await deleteMeeting(meeting.id);
                     meetingSaves.discard(meeting.id);
-                    transcriptSaves.discardWhere((item) => item.meetingId === meeting.id);
-                    minutesSaves.discardWhere((item) => item.meetingId === meeting.id);
+                    meetingBases.current.delete(meeting.id);
+                    transcriptSaves.discardWhere(({ item }) => item.meetingId === meeting.id);
+                    minutesSaves.discardWhere(({ item }) => item.meetingId === meeting.id);
                     translationSaves.discardWhere((item) => item.segment.meetingId === meeting.id);
                     const nextSelected =
                       meetingsRef.current.find((item) => item.id !== meeting.id)?.id ?? null;
@@ -1528,6 +1662,22 @@ function WorkspaceApp({
                 </p>
               )}
 
+              {conflicts.has(meeting.id) && (
+                <div role="alert" className="hint">
+                  {t(
+                    '另一個分頁已修改相同欄位。可將目前標題與筆記另存為新會議，錄音及逐字稿仍留在原會議。',
+                  )}
+                  <button
+                    type="button"
+                    className="secondary small-button"
+                    disabled={workspaceLocked}
+                    onClick={() => void saveConflictingNotes()}
+                  >
+                    {t('另存筆記副本')}
+                  </button>
+                </div>
+              )}
+
               {recordings.length > 0 && (
                 <div className="recordings-list">
                   {recordings.map((item) => (
@@ -1541,6 +1691,7 @@ function WorkspaceApp({
                       }
                       disabled={workspaceLocked}
                       onTranscribe={setRecordingToTranscribe}
+                      onDuration={onRecordingDuration}
                     />
                   ))}
                 </div>
@@ -1567,6 +1718,7 @@ function WorkspaceApp({
                   onCloseRecordingTranscription={closeRecordingTranscription}
                   onTranslate={handleTranslate}
                   onTextChange={handleSegmentTextChange}
+                  onRecover={recoverSegment}
                   onFinalizeSegment={handleFinalizeSegment}
                   onDeleteSegment={handleDeleteSegment}
                   onSpeakerChange={handleSpeakerChange}
@@ -1632,10 +1784,12 @@ function WorkspaceApp({
                 <div className="card studio-panel" hidden={studioTab !== 'minutes'}>
                   <MinutesStudio
                     key={`minutes-${meeting.id}`}
+                    visible={studioTab === 'minutes'}
                     meetingId={meeting.id}
                     meetingTitle={meeting.title}
                     meetingLanguages={meetingLanguages}
                     text={minutesText}
+                    checkSource={checkMinutesSource}
                     settings={settings}
                     onBusyChange={setGenerating}
                     onRecordsCountChange={setMinutesCount}
@@ -1692,13 +1846,30 @@ function WorkspaceApp({
         onClose={() => setPasswordDialogOpen(false)}
       />
 
-      {user.role === 'admin' && (
-        <AdminDialog
-          open={adminOpen}
-          currentUser={user}
-          onClose={() => setAdminOpen(false)}
-          onPricingChanged={() => void refreshPricingCurrency()}
-        />
+      {user.role === 'admin' && adminOpen && (
+        <PanelBoundary
+          fallback={
+            <div role="alert" className="error admin-load-error">
+              {t('管理後台載入失敗。請在錄音結束後重新整理。')}
+              <button
+                type="button"
+                className="secondary small-button"
+                onClick={() => setAdminOpen(false)}
+              >
+                {t('關閉')}
+              </button>
+            </div>
+          }
+        >
+          <Suspense fallback={null}>
+            <AdminDialog
+              open={adminOpen}
+              currentUser={user}
+              onClose={() => setAdminOpen(false)}
+              onPricingChanged={() => void refreshPricingCurrency()}
+            />
+          </Suspense>
+        </PanelBoundary>
       )}
     </div>
   );
@@ -1714,8 +1885,12 @@ export function App() {
   const [loadError, setLoadError] = useState('');
   const [accountChanged, setAccountChanged] = useState(false);
   const authCheck = useRef(0);
+  const [logoutPending, setLogoutPending] = useState(pendingLogout);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   const handleAuthLost = useCallback(() => {
+    const account = workspaceAccountId() ?? pendingLogout();
+    if (account) clearSessionSettings(account);
     authCheck.current += 1;
     setUser(null);
     setStatus('unauthenticated');
@@ -1723,7 +1898,13 @@ export function App() {
 
   const bootstrapAuth = useCallback(
     async (initial = false) => {
+      const locked = pendingLogout();
+      setLogoutPending(locked);
       const check = ++authCheck.current;
+      if (locked) {
+        handleAuthLost();
+        return;
+      }
       if (initial) setLoadError('');
       try {
         const response = await fetch('/api/health');
@@ -1748,6 +1929,7 @@ export function App() {
           gemini: Boolean(data?.serverKeys?.gemini),
         });
         setAccountChanged(false);
+        if (!nextUser && workspaceAccountId()) clearSessionSettings();
         setUser(nextUser);
         setStatus(nextUser ? 'authenticated' : 'unauthenticated');
         setLoadError('');
@@ -1764,7 +1946,8 @@ export function App() {
   useEffect(() => {
     const check = () => void bootstrapAuth(!workspaceAccountId());
     const checkStorage = (event: StorageEvent) => {
-      if (event.key === WORKSPACE_SESSION_CHANGED) check();
+      if (event.key === LOGOUT_PENDING && event.newValue) clearSessionSettings(event.newValue);
+      if (event.key === WORKSPACE_SESSION_CHANGED || event.key === LOGOUT_PENDING) check();
     };
     const sessionLost = () => {
       handleAuthLost();
@@ -1797,17 +1980,42 @@ export function App() {
   );
 
   const handleLogout = useCallback(async () => {
+    const account = pendingLogout() ?? workspaceAccountId();
+    if (!account) return;
+    lockLogout(account);
+    setLogoutPending(account);
+    setLoggingOut(true);
+    handleAuthLost();
+    setInitialHealth({ ok: true, openai: false, gemini: false });
     try {
-      await logoutUser();
-    } catch {
-      // Always clear local session keys and workspace state even if the backend is unreachable.
-    } finally {
-      clearSessionSettings();
+      await logoutUser(account);
+      if (pendingLogout() === account) lockLogout(null);
+      setLogoutPending(pendingLogout());
       announceSessionChange();
-      handleAuthLost();
-      setInitialHealth({ ok: true, openai: false, gemini: false });
+    } catch {
+      // The session may still be valid. Keep the workspace locked until retry.
+    } finally {
+      setLoggingOut(false);
     }
   }, [handleAuthLost]);
+
+  if (logoutPending)
+    return (
+      <div className="auth-screen">
+        <div className="auth-card">
+          <LanguageSelect />
+          <p role="status">{loggingOut ? t('正在登出…') : t('尚未完成登出。請檢查連線並重試。')}</p>
+          <button
+            type="button"
+            className="record"
+            disabled={loggingOut}
+            onClick={() => void handleLogout()}
+          >
+            {t('重試登出')}
+          </button>
+        </div>
+      </div>
+    );
 
   if (status === 'loading') {
     return (

@@ -2,6 +2,16 @@ import { useEffect, useState } from 'react';
 import type { UsageCalendar, UsageDatePreset } from '../../shared/types';
 import { fetchUsageCalendar } from './authClient';
 
+export function useUsageSearch() {
+  const [searchInput, setSearchInput] = useState('');
+  const [search, setSearch] = useState('');
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSearch(searchInput), 250);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+  return { search, searchInput, setSearchInput };
+}
+
 export function useUsageCalendar(open: boolean) {
   const [calendar, setCalendar] = useState<UsageCalendar>();
   const [preset, setPreset] = useState<UsageDatePreset | null>('month');

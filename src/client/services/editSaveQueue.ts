@@ -1,5 +1,6 @@
 interface PendingWrite<T> {
   value: T;
+  failure?: unknown;
   timer?: ReturnType<typeof setTimeout>;
   write?: Promise<void>;
   onSettled?: (saved: boolean) => void;
@@ -29,6 +30,8 @@ export class EditSaveQueue<T> {
       try {
         await this.save(entry.value);
         saved = true;
+      } catch (error) {
+        entry.failure = error;
       } finally {
         if (this.pending.get(id) === entry) {
           if (saved) this.pending.delete(id);
@@ -50,6 +53,18 @@ export class EditSaveQueue<T> {
     return ![...this.pending.values()].some((entry) => inScope(entry.value));
   }
 
+  get(id: string) {
+    return this.pending.get(id)?.value;
+  }
+  failure(id: string) {
+    return this.pending.get(id)?.failure;
+  }
+  cancelDelayed(id: string) {
+    const entry = this.pending.get(id);
+    if (!entry || entry.write || entry.failure) return false;
+    this.discard(id);
+    return true;
+  }
   values(): T[] {
     return [...this.pending.values()].map((entry) => entry.value);
   }
@@ -62,4 +77,10 @@ export class EditSaveQueue<T> {
   discardWhere(inScope: (value: T) => boolean) {
     for (const [id, entry] of this.pending) if (inScope(entry.value)) this.discard(id);
   }
+}
+
+// Edits scheduled while an earlier transaction is running share its confirmed baseline.
+export interface TextEdit<T> {
+  item: T;
+  base: { text: string };
 }

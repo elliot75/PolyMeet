@@ -1,3 +1,4 @@
+import { usageTitle } from '../../shared/protocol';
 import { workspaceFetch } from './workspaceSession';
 import { OPENAI_MAX_AUDIO_SECONDS, splitAudio } from '../audio/audioChunker';
 import { normalizeAudioMime } from '../audio/audioMime';
@@ -45,7 +46,8 @@ export async function* transcribeAudio(
     );
     form.set('file', part.file);
     form.set('meetingId', recording.meetingId);
-    if (meetingTitle) form.set('meetingTitle', meetingTitle);
+    const title = usageTitle(meetingTitle);
+    if (title) form.set('meetingTitle', title);
     if (usageSessionId) form.set('usageSessionId', usageSessionId);
     const partAudioSeconds = part.durationSeconds ?? recording.durationSeconds;
     if (partAudioSeconds && Number.isFinite(partAudioSeconds) && partAudioSeconds > 0) {

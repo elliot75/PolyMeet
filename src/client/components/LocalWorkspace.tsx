@@ -63,7 +63,7 @@ export function LocalWorkspace({
   const [operation, setOperation] = useState<'export' | 'import' | 'legacy'>();
   const [confirmLegacy, setConfirmLegacy] = useState(false);
   const [status, setStatus] = useState<LocalizedMessage>('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<LocalizedMessage>('');
 
   useEffect(() => {
     let active = true;
@@ -112,28 +112,30 @@ export function LocalWorkspace({
         if (!session.ok || (await session.json()).user?.id !== user.id) {
           throw new Error('登入帳號已變更，請重新開啟工作區。');
         }
-        let olderMeetings: Meeting[] = [];
+        let olderMeetings: unknown[] = [];
         let unreadableMeetingList = false;
         try {
           const parsed: unknown = JSON.parse(localStorage.getItem('polymeet-meetings') || '[]');
-          if (
-            !Array.isArray(parsed) ||
-            parsed.some((item) => !item || typeof item.id !== 'string')
-          ) {
+          if (!Array.isArray(parsed)) {
             throw new Error('invalid_legacy_meeting_list');
           }
           olderMeetings = parsed;
         } catch {
           unreadableMeetingList = true;
         }
-        const meetings = await importLegacyWorkspace(user.id, olderMeetings);
+        let skipped = 0;
+        const meetings = await importLegacyWorkspace(user.id, olderMeetings, (count) => {
+          skipped += count;
+        });
         if (meetings.length) onImported(meetings);
         setStatus(
           meetings.length
             ? message('已匯入 {1} 場舊版會議。', meetings.length)
             : '沒有尚未匯入的舊版會議。',
         );
-        if (unreadableMeetingList) {
+        if (skipped) {
+          setError(message('已略過 {1} 場格式不符的會議，原始資料已保留。', skipped));
+        } else if (unreadableMeetingList) {
           setError('部分舊版會議清單無法讀取，原始清單仍保留。');
         }
         setConfirmLegacy(false);

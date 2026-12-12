@@ -43,9 +43,9 @@ export function setSettingsNamespace(userId: string | null) {
   currentSettingsKey = userId ? `polymeet-settings:${userId}` : 'polymeet-settings';
 }
 
-export function clearSessionSettings() {
+export function clearSessionSettings(accountId?: string) {
   try {
-    sessionStorage.removeItem(currentSettingsKey);
+    sessionStorage.removeItem(accountId ? `polymeet-settings:${accountId}` : currentSettingsKey);
   } catch {
     // Ignore storage errors.
   }

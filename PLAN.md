@@ -1,5 +1,7 @@
 # PolyMeet 專案實作計畫書
 
+> 本文保留原始設計。現行後端使用 SQLite 儲存帳號、登入狀態、用量及費率。部署設定與資料保存範圍請參閱 [README](README.md)。
+
 ## 1. 專案概述與目標
 
 **PolyMeet** 是一個針對會議場景打造的現代化 Web 應用程式，支援 **OpenAI** 與 **Google Gemini** 雙 Provider（支援前端 BYOK 與伺服器 `.env` fallback），滿足以下核心需求：

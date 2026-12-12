@@ -30,9 +30,19 @@ vi.mock('openai', () => ({
     models = { list: mocked.openaiModels };
   },
 }));
+import 'fake-indexeddb/auto';
+import {
+  listSegments,
+  saveMeeting,
+  saveUploadedRecording,
+  saveSegment,
+  setMeetingDbNamespace,
+} from '../src/client/db/meetingDb';
+import { transcribeSavedRecording } from '../src/client/services/fileTranscription';
+import { defaults } from '../src/client/services/settings';
 import { app } from '../src/server/app';
 import { createSession, createUser, SESSION_COOKIE_NAME } from '../src/server/auth';
-import { queryUsageReport } from '../src/server/usage';
+import { buildUsageCsv, queryUsageReport } from '../src/server/usage';
 import { resetDbForTesting } from '../src/server/db';
 
 function form() {
@@ -67,8 +77,219 @@ describe('provider routes with simulated services', () => {
     });
     mocked.remove.mockResolvedValue({});
     mocked.generate.mockResolvedValue({
+      candidates: [{ finishReason: 'STOP' }],
       text: JSON.stringify({ segments: [{ startSeconds: 1, endSeconds: 2, text: 'hello' }] }),
     });
+  });
+
+  it('keeps a minute-only call pending without a duration despite complete token counts', async () => {
+    const data = form();
+    data.set('provider', 'openai');
+    data.set('model', 'gpt-transcribe');
+    mocked.openaiTranscribe.mockResolvedValueOnce({
+      text: 'test',
+      usage: { type: 'tokens', input_tokens: 400, output_tokens: 100, total_tokens: 500 },
+    });
+    const res = await app.request('/api/transcribe-file', {
+      method: 'POST',
+      headers: { Cookie: cookie, 'x-openai-api-key': 'stub' },
+      body: data,
+    });
+    expect(res.status).toBe(200);
+    expect(queryUsageReport({}).totals).toMatchObject({
+      pendingCalls: 1,
+      totalTokens: 500,
+      costUsd: 0,
+    });
+  });
+  it('marks minute fallback as estimated when only the client supplied duration', async () => {
+    const data = form();
+    data.set('provider', 'openai');
+    data.set('model', 'gpt-4o-transcribe');
+    data.set('audioSeconds', '60');
+    mocked.openaiTranscribe.mockResolvedValueOnce({
+      text: 'test',
+      usage: { type: 'tokens', total_tokens: 500 },
+    });
+    const res = await app.request('/api/transcribe-file', {
+      method: 'POST',
+      headers: { Cookie: cookie, 'x-openai-api-key': 'stub' },
+      body: data,
+    });
+    expect(await res.json()).toMatchObject({
+      usage: { totalTokens: 500, estimated: true, costUsd: 0.006 },
+    });
+    const report = queryUsageReport({});
+    expect(report.totals.pendingCalls).toBe(0);
+    expect(buildUsageCsv(report, 'detail')).toContain('依時長估算');
+  });
+  it.each([undefined, 0])(
+    'distinguishes an absent output count from reported zero (%s)',
+    async (count) => {
+      const data = form();
+      data.set('model', 'gemini-3.8-flash');
+      mocked.generate.mockResolvedValueOnce({
+        candidates: [{ finishReason: 'STOP' }],
+        text: JSON.stringify({ segments: [{ startSeconds: 1, endSeconds: 2, text: 'test' }] }),
+        usageMetadata: { promptTokenCount: 2000, candidatesTokenCount: count },
+      });
+      const res = await app.request('/api/transcribe-file', {
+        method: 'POST',
+        headers: { Cookie: cookie, 'x-gemini-api-key': 'stub' },
+        body: data,
+      });
+      expect(res.status).toBe(200);
+      expect(queryUsageReport({}).totals).toMatchObject({
+        pendingCalls: count === undefined ? 1 : 0,
+        totalTokens: 2000,
+      });
+    },
+  );
+  it('does not settle a token-only model when usage includes only an aggregate', async () => {
+    mocked.generate.mockResolvedValueOnce({
+      candidates: [{ finishReason: 'STOP' }],
+      text: JSON.stringify({ segments: [] }),
+      usageMetadata: { totalTokenCount: 2500 },
+    });
+    const data = form();
+    data.set('model', 'gemini-3.8-flash');
+    const resp = await app.request('/api/transcribe-file', {
+      method: 'POST',
+      headers: { Cookie: cookie, 'X-Gemini-Api-Key': 'stub' },
+      body: data,
+    });
+    expect(resp.status).toBe(200);
+    expect(queryUsageReport({}).totals).toMatchObject({ totalTokens: 2500, pendingCalls: 1 });
+  });
+  it('preserves reported tokens if Gemini returns invalid JSON', async () => {
+    mocked.generate.mockResolvedValueOnce({
+      candidates: [{ finishReason: 'STOP' }],
+      text: '{',
+      usageMetadata: { promptTokenCount: 2000, candidatesTokenCount: 500, totalTokenCount: 2500 },
+    });
+    const data = form();
+    data.set('model', 'gemini-3.8-flash');
+    const resp = await app.request('/api/transcribe-file', {
+      method: 'POST',
+      headers: { Cookie: cookie, 'X-Gemini-Api-Key': 'stub' },
+      body: data,
+    });
+    expect(resp.status).toBe(502);
+    expect(queryUsageReport({}).totals.totalTokens).toBe(2500);
+  });
+  it.each(['MAX_TOKENS', 'SAFETY', undefined])(
+    'keeps the original transcript for incomplete Gemini audio (%s)',
+    async (finishReason) => {
+      mocked.generate.mockResolvedValueOnce({
+        text: JSON.stringify({ segments: [{ startSeconds: 0, endSeconds: 1, text: 'example' }] }),
+        candidates: [{ finishReason }],
+        usageMetadata: { promptTokenCount: 2000, candidatesTokenCount: 500, totalTokenCount: 2500 },
+      });
+      setMeetingDbNamespace(crypto.randomUUID());
+      await saveMeeting({ id: 'm', title: 'QA', mode: '一般會議', notes: '', createdAt: 1 });
+      const recording = {
+        id: 'rec',
+        meetingId: 'm',
+        mimeType: 'audio/wav',
+        completed: true,
+        createdAt: 1,
+      };
+      await saveUploadedRecording(recording, new Blob(['fixture'], { type: 'audio/wav' }));
+      const previous = {
+        id: 'original',
+        recordingId: 'rec',
+        meetingId: 'm',
+        track: 'mic' as const,
+        speakerLabel: 'QA',
+        text: 'previous version',
+        isFinal: true,
+        startedAtMs: 0,
+      };
+      await saveSegment(previous);
+      let status = 0;
+      vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+        const response = await app.request(path, {
+          ...init,
+          headers: { Cookie: cookie, 'X-Gemini-Api-Key': 'stub' },
+        });
+        status = response.status;
+        return response;
+      });
+      try {
+        await transcribeSavedRecording(
+          {
+            recording,
+            settings: { ...defaults, sttProvider: 'gemini' },
+            languageHints: [],
+            signal: new AbortController().signal,
+            onPartStart: () => {},
+            onPartComplete: () => {},
+          },
+          [previous],
+        ).catch(() => {});
+        const keepOriginal = (await listSegments('m')).some((s) => s.id === previous.id);
+        expect({ status, keepOriginal }).toEqual({ status: 502, keepOriginal: true });
+        expect(mocked.remove).toHaveBeenCalledTimes(1);
+        expect(queryUsageReport({}).totals.totalTokens).toBe(2500);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it('keeps billed usage when OpenAI audio data is malformed', async () => {
+    mocked.openaiTranscribe.mockResolvedValueOnce({
+      segments: [{ start: -1, end: 2, text: 'test' }],
+      usage: { type: 'tokens', input_tokens: 12, output_tokens: 3 },
+    });
+    const data = form();
+    data.set('provider', 'openai');
+    const response = await app.request('/api/transcribe-file', {
+      method: 'POST',
+      headers: { Cookie: cookie, 'X-OpenAI-API-Key': 'stub' },
+      body: data,
+    });
+    expect(response.status).toBe(502);
+    expect(queryUsageReport({}).totals.totalTokens).toBe(15);
+  });
+
+  it('streams a minutes list before completion and corrects only Markdown text', async () => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    mocked.openaiResponse.mockResolvedValueOnce(
+      (async function* () {
+        yield { type: 'response.output_text.delta', delta: '- 会议\n' };
+        await promise;
+        yield { type: 'response.output_text.delta', delta: '- `代码`' };
+        yield { type: 'response.completed', response: { usage: { total_tokens: 25 } } };
+      })(),
+    );
+    const result = await app.request('/api/minutes/stream', {
+      method: 'POST',
+      headers: { Cookie: cookie, 'X-OpenAI-API-Key': 'stub', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'openai',
+        model: 'gpt-5-mini',
+        text: 'test',
+        targetLanguage: '繁體中文',
+        action: 'polish',
+        style: 'standard',
+        streamDraft: '1',
+      }),
+    });
+    const reader = result.body!.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      expect((await reader.read()).value).toContain('- 会议');
+    } finally {
+      resolve();
+    }
+    let rest = '';
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      rest += chunk.value;
+    }
+    expect(rest).toContain(JSON.stringify('- 會議\n- `代码`'));
+    expect(queryUsageReport({}).totals.pendingCalls).toBe(1);
   });
 
   it('uses provider-billed audio seconds instead of a larger browser or transcript estimate', async () => {
@@ -127,6 +348,7 @@ describe('provider routes with simulated services', () => {
 
   it('returns Gemini timestamps, optional speakers, usage tokens, and deletes the uploaded cloud file', async () => {
     mocked.generate.mockResolvedValue({
+      candidates: [{ finishReason: 'STOP' }],
       text: JSON.stringify({
         segments: [
           { startSeconds: 1, endSeconds: 2, text: 'hello', speaker: ' 語者 A ' },
@@ -187,6 +409,7 @@ describe('provider routes with simulated services', () => {
 
   it('uses the Gemini audio cache rate when the provider reports the cached modality', async () => {
     mocked.generate.mockResolvedValueOnce({
+      candidates: [{ finishReason: 'STOP' }],
       text: '{"segments":[]}',
       usageMetadata: {
         promptTokenCount: 1500,

@@ -2,6 +2,7 @@ import type { SttServerEvent, SttStart } from '../../shared/protocol';
 import { LiveSttClient } from './liveSttClient';
 
 export class LiveCapture {
+  private stopping?: Promise<void>;
   private nodes: AudioWorkletNode[] = [];
   private clients: LiveSttClient[] = [];
   private context?: AudioContext;
@@ -22,7 +23,9 @@ export class LiveCapture {
     const context = new AudioContext();
     this.context = context;
     if (context.state === 'suspended') await context.resume();
+    if (this.stopping) return;
     await context.audioWorklet.addModule('/audio-worklet.js');
+    if (this.stopping) return;
     for (const track of tracks) {
       const client = new LiveSttClient(
         { type: 'session.start', ...options, sampleRate: targetRate, track: track.role },
@@ -82,7 +85,10 @@ export class LiveCapture {
   async resume() {
     await this.context?.resume();
   }
-  async stop() {
+  stop() {
+    return (this.stopping ??= this.finish());
+  }
+  private async finish() {
     try {
       await this.pause();
       const drained = await Promise.all(this.clients.map((client) => client.drain()));

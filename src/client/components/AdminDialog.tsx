@@ -1,7 +1,7 @@
 import { formatBillingDate, formatDuration, formatMeetingTitle } from '../i18n/format';
 import { useI18n, message, type LocalizedMessage } from '../i18n/preferences';
 import { UsageReconciliation } from './UsageReconciliation';
-import { useUsageCalendar } from '../services/useUsageCalendar';
+import { useUsageCalendar, useUsageSearch } from '../services/useUsageCalendar';
 import {
   Fragment,
   useCallback,
@@ -77,7 +77,7 @@ export function AdminDialog({
     useUsageCalendar(open);
   const [keySource, setKeySource] = useState<KeySource | 'all'>('server_env');
   const [userIdFilter, setUserIdFilter] = useState('');
-  const [search, setSearch] = useState('');
+  const { search, searchInput, setSearchInput } = useUsageSearch();
   const [report, setReport] = useState<UsageReportResponse | null>(null);
   const [loadingReport, setLoadingReport] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
@@ -116,13 +116,17 @@ export function AdminDialog({
     [userIdFilter, keySource, from, to, search],
   );
   const reportRequest = useRef(0);
+  const reportAbort = useRef<AbortController | null>(null);
   const loadReport = useCallback(async () => {
     if (!ready) return;
+    reportAbort.current?.abort();
+    const controller = new AbortController();
+    reportAbort.current = controller;
     const request = ++reportRequest.current;
     setLoadingReport(true);
     setError('');
     try {
-      const data = await adminFetchUsage(usageFilters);
+      const data = await adminFetchUsage(usageFilters, controller.signal);
       if (request === reportRequest.current) setReport(data);
     } catch (err) {
       if (request === reportRequest.current) {
@@ -174,6 +178,7 @@ export function AdminDialog({
     if (open && tab === 'reconciliation') void loadReport();
     return () => {
       reportRequest.current += 1;
+      reportAbort.current?.abort();
     };
   }, [open, tab, loadReport]);
 
@@ -436,15 +441,15 @@ export function AdminDialog({
                 <input
                   type="search"
                   placeholder={t('帳號 / 會議 / 模型…')}
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
                 />
               </label>
               <div className="filter-actions">
                 <button
                   type="button"
                   className="secondary small-button"
-                  disabled={!ready || loadingReport}
+                  disabled={searchInput !== search || !ready || loadingReport}
                   onClick={() => void loadReport()}
                 >
                   <IconRefresh size={14} />
@@ -453,7 +458,9 @@ export function AdminDialog({
                 <button
                   type="button"
                   className="secondary small-button"
-                  disabled={!ready || loadingReport || !report?.accounts.length}
+                  disabled={
+                    searchInput !== search || !ready || loadingReport || !report?.accounts.length
+                  }
                   onClick={() =>
                     void downloadCsvFromUrl(
                       adminUsageCsvUrl(
@@ -470,7 +477,12 @@ export function AdminDialog({
                 <button
                   type="button"
                   className="secondary small-button"
-                  disabled={!ready || loadingReport || !report?.dailyMeetings.length}
+                  disabled={
+                    searchInput !== search ||
+                    !ready ||
+                    loadingReport ||
+                    !report?.dailyMeetings.length
+                  }
                   onClick={() =>
                     void downloadCsvFromUrl(
                       adminUsageCsvUrl(
@@ -709,6 +721,11 @@ export function AdminDialog({
                                                 {m.pendingCalls === m.calls
                                                   ? t('待確認')
                                                   : formatUsd(m.costUsd)}
+                                                {m.estimated && (
+                                                  <small className="token-sub">
+                                                    {t('依時長估算')}
+                                                  </small>
+                                                )}
                                                 {m.pricingMissing && (
                                                   <small className="warn-note">
                                                     {t('未設定費率')}

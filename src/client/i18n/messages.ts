@@ -1,5 +1,91 @@
 /* Traditional Chinese source text maps to Simplified Chinese, Vietnamese, and English. */
 export const messages = {
+  '部分會議格式不符，請逐場備份可讀取的會議。': [
+    '部分会议格式不符，请逐场备份可读取的会议。',
+    'Một số cuộc họp sai định dạng. Hãy sao lưu riêng từng cuộc họp đọc được.',
+    'Some meetings have an invalid format. Back up readable meetings individually.',
+  ],
+  '已略過 {1} 場格式不符的會議，原始資料已保留。': [
+    '已跳过 {1} 场格式不符的会议，原始数据已保留。',
+    'Đã bỏ qua {1} cuộc họp sai định dạng và giữ lại dữ liệu gốc.',
+    'Skipped {1} invalid meetings. The original data was kept.',
+  ],
+  '管理後台載入失敗。請在錄音結束後重新整理。': [
+    '管理后台加载失败。请在录音结束后刷新。',
+    'Không tải được trang quản trị. Hãy tải lại sau khi ghi âm xong.',
+    'Could not load the admin panel. Refresh after recording ends.',
+  ],
+  '預覽載入失敗，以下顯示純文字。': [
+    '预览加载失败，以下显示纯文本。',
+    'Không tải được bản xem trước. Hiển thị văn bản thuần bên dưới.',
+    'Preview unavailable. Showing plain text below.',
+  ],
+  '會議已在其他分頁刪除，錄音已停止。': [
+    '会议已在其他标签页删除，录音已停止。',
+    'Cuộc họp đã bị xóa ở thẻ khác. Đã dừng ghi âm.',
+    'Recording stopped because another tab deleted this meeting.',
+  ],
+  '其他分頁正在錄音，請先停止並完成儲存。': [
+    '其他标签页正在录音，请先停止并完成保存。',
+    'Thẻ khác đang ghi âm. Hãy dừng và lưu bản ghi trước.',
+    'Another tab is recording. Stop and save the recording first.',
+  ],
+  '逐字稿已在其他分頁變更或移除，請另存草稿。': [
+    '逐字稿已在其他标签页更改或移除，请另存草稿。',
+    'Bản chép lời đã bị sửa hoặc xóa ở thẻ khác. Hãy lưu bản nháp riêng.',
+    'Another tab changed or removed this transcript. Save your draft separately.',
+  ],
+  另存逐字稿草稿: ['另存逐字稿草稿', 'Lưu bản nháp riêng', 'Save separate transcript draft'],
+  '會議內容已變更或尚未儲存，請確認後再生成。': [
+    '会议内容已更改或尚未保存，请确认后再生成。',
+    'Nội dung đã thay đổi hoặc chưa lưu. Kiểm tra trước khi tạo lại.',
+    'Meeting content changed or is unsaved. Review it before generating again.',
+  ],
+  '這份紀錄已在其他分頁變更，請將修改另存為版本。': [
+    '这份记录已在其他标签页更改，请将修改另存为版本。',
+    'Biên bản đã thay đổi ở thẻ khác. Hãy lưu thành phiên bản mới.',
+    'Another tab edited these minutes. Save your changes as a new version.',
+  ],
+  '筆記副本・{1}': ['笔记副本・{1}', 'Bản sao ghi chú・{1}', 'Notes copy · {1}'],
+  另存筆記副本: ['另存笔记副本', 'Lưu bản sao ghi chú', 'Save a copy of notes'],
+  '另一個分頁已修改相同欄位。可將目前標題與筆記另存為新會議，錄音及逐字稿仍留在原會議。': [
+    '另一个标签页已修改相同字段。可将当前标题和笔记另存为新会议，录音和逐字稿仍留在原会议。',
+    'Thẻ khác đã sửa cùng trường. Bạn có thể lưu tiêu đề và ghi chú vào cuộc họp mới. Bản ghi âm và bản chép lời vẫn ở cuộc họp gốc.',
+    'Another tab changed the same field. Save this title and notes as a new meeting. Recordings and transcripts stay with the original.',
+  ],
+  空白內容不會覆蓋已保存的版本: [
+    '空白内容不会覆盖已保存的版本',
+    'Nội dung trống sẽ không ghi đè phiên bản đã lưu',
+    'Blank text will not replace the saved version',
+  ],
+  還原內容: ['还原内容', 'Khôi phục nội dung', 'Restore text'],
+  '無法繼續分段轉錄，請重新選取音檔。': [
+    '无法继续分段转录，请重新选择音频文件。',
+    'Không thể tiếp tục chép lời theo đoạn. Hãy chọn lại tệp âm thanh.',
+    'Cannot resume transcription. Select the audio file again.',
+  ],
+  '部分編輯尚未儲存，仍要登出嗎？': [
+    '部分编辑尚未保存，仍要退出吗？',
+    'Một số thay đổi chưa được lưu. Vẫn đăng xuất?',
+    'Some edits are unsaved. Sign out anyway?',
+  ],
+  '正在登出…': ['正在退出…', 'Đang đăng xuất…', 'Signing out…'],
+  '尚未完成登出。請檢查連線並重試。': [
+    '尚未完成退出。请检查连接并重试。',
+    'Chưa đăng xuất xong. Hãy kiểm tra kết nối và thử lại.',
+    'Sign-out is incomplete. Check your connection and try again.',
+  ],
+  重試登出: ['重试退出', 'Thử đăng xuất lại', 'Retry sign-out'],
+  '備份清單超過 128 MiB，請按會議分別匯出。': [
+    '备份清单超过 128 MiB，请按会议分别导出。',
+    'Danh mục sao lưu vượt 128 MiB. Hãy xuất từng cuộc họp.',
+    'Backup manifest exceeds 128 MiB. Export meetings individually.',
+  ],
+  '儲存失敗。請先複製編輯內容，再檢查其他分頁的變更及儲存空間。': [
+    '保存失败。请先复制编辑内容，再检查其他标签页的更改及存储空间。',
+    'Lưu thất bại. Hãy sao chép nội dung, sau đó kiểm tra các thẻ khác và bộ nhớ.',
+    'Save failed. Copy your edits, then check other tabs for changes and check storage space.',
+  ],
   逐字稿: ['逐字稿', 'Bản chép lời', 'Transcript'],
   譯文: ['译文', 'Bản dịch', 'Translation'],
   'AI 紀錄': ['AI 记录', 'Biên bản AI', 'AI minutes'],
@@ -1145,7 +1231,7 @@ export const messages = {
   ' · {1} 次': [' · {1} 次', ' · Lượt gọi: {1}', ' · Calls: {1}'],
   '音訊 {1}': ['音频 {1}', 'Âm thanh: {1}', 'Audio: {1}'],
   '快取 {1}': ['缓存 {1}', 'Lưu đệm: {1}', 'Cached: {1}'],
-  依時長計費: ['依时长计费', 'Tính phí theo thời lượng', 'Billed by duration'],
+  依時長估算: ['按时长估算', 'Ước tính theo thời lượng', 'Estimated by duration'],
   '本次作業未呼叫雲端 AI 模型（費用為 $0.0000），僅記錄本機錄音使用時間。': [
     '本次作业未调用云端 AI 模型（费用为 $0.0000），仅记录本机录音使用时间。',
     'Phiên này chỉ ghi nhận thời gian ghi âm cục bộ. Không gọi mô hình AI đám mây, chi phí là $0.0000.',

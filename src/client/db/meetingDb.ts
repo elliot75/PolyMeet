@@ -4,7 +4,11 @@ import {
   type MinutesRecord,
   type TranscriptSegment,
 } from '../../shared/types';
-import { buildMeetingArchive, readMeetingArchive } from '../services/meetingArchive';
+import {
+  buildMeetingArchive,
+  readMeetingArchive,
+  normalizeMeetings,
+} from '../services/meetingArchive';
 
 export { MAX_SPEAKER_LABEL_LENGTH };
 
@@ -155,12 +159,47 @@ export async function searchMeetingContent(
   return matches;
 }
 
-export async function listMeetings(): Promise<Meeting[]> {
-  return (await (await db()).getAll('meetings')).sort((a, b) => b.createdAt - a.createdAt);
+export async function getMeeting(id: string): Promise<Meeting | undefined> {
+  const row = await (await db()).get('meetings', id);
+  return row && normalizeMeetings([row])[0];
+}
+
+export async function listMeetings(onSkipped?: (count: number) => void): Promise<Meeting[]> {
+  return normalizeMeetings(await (await db()).getAll('meetings'), onSkipped).sort(
+    (a, b) => b.createdAt - a.createdAt,
+  );
 }
 export async function saveMeeting(meeting: Meeting): Promise<void> {
   await (await db()).put('meetings', meeting);
 }
+export class MeetingEditConflict extends Error {
+  constructor(readonly current: Meeting) {
+    super('meeting edit conflict');
+  }
+}
+
+// Compare against this tab's last snapshot, never a stale full-row replacement.
+export async function persistMeetingEdit(next: Meeting, base?: Meeting): Promise<Meeting> {
+  const tx = (await db()).transaction('meetings', 'readwrite');
+  if (!base) {
+    await Promise.all([tx.store.add(next), tx.done]);
+    return next;
+  }
+  const current = await tx.store.get(next.id);
+  if (!current) throw new Error('meeting deleted');
+  const merged = { ...current, notes: current.notes ?? '' };
+  const keys = ['title', 'notes', 'mode', 'sourceLang', 'targetLang'] as const;
+  for (const key of keys) {
+    if (next[key] === base[key]) continue;
+    if (merged[key] !== base[key] && merged[key] !== next[key]) {
+      throw new MeetingEditConflict({ ...current, notes: current.notes ?? '' });
+    }
+    Object.assign(merged, { [key]: next[key] });
+  }
+  await Promise.all([tx.store.put(merged), tx.done]);
+  return merged;
+}
+
 export async function migrateMeetings(meetings: Meeting[]): Promise<void> {
   const database = await db();
   const tx = database.transaction('meetings', 'readwrite');
@@ -170,14 +209,20 @@ export async function migrateMeetings(meetings: Meeting[]): Promise<void> {
   await tx.done;
 }
 export async function saveRecording(recording: Recording): Promise<void> {
-  await (await db()).put('recordings', recording);
+  const tx = (await db()).transaction(['meetings', 'recordings'], 'readwrite');
+  if (!(await tx.objectStore('meetings').getKey(recording.meetingId)))
+    throw new Error('meeting deleted');
+  await Promise.all([tx.objectStore('recordings').put(recording), tx.done]);
 }
 export async function saveAudioChunk(
   recordingId: string,
   sequence: number,
   blob: Blob,
 ): Promise<void> {
-  await (await db()).put('audioChunks', { recordingId, sequence, blob });
+  const tx = (await db()).transaction(['recordings', 'audioChunks'], 'readwrite');
+  if (!(await tx.objectStore('recordings').getKey(recordingId)))
+    throw new RecordingDeletedError('recording deleted');
+  await Promise.all([tx.objectStore('audioChunks').put({ recordingId, sequence, blob }), tx.done]);
 }
 export async function saveUploadedRecording(recording: Recording, file: Blob): Promise<void> {
   const tx = (await db()).transaction(['meetings', 'recordings', 'audioChunks'], 'readwrite');
@@ -189,6 +234,15 @@ export async function saveUploadedRecording(recording: Recording, file: Blob): P
   await tx.objectStore('audioChunks').put({ recordingId: recording.id, sequence: 0, blob: file });
   await tx.done;
 }
+export async function storeRecordingDuration(id: string, durationSeconds: number) {
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) return;
+  const tx = (await db()).transaction('recordings', 'readwrite');
+  const recording = await tx.store.get(id);
+  if (recording && recording.durationSeconds === undefined) {
+    await Promise.all([tx.store.put({ ...recording, durationSeconds }), tx.done]);
+  } else await tx.done;
+}
+
 export async function listRecordings(meetingId: string): Promise<Recording[]> {
   return (await (await db()).getAllFromIndex('recordings', 'by-meeting', meetingId)).sort(
     (a, b) => b.createdAt - a.createdAt,
@@ -203,14 +257,48 @@ export async function getRecordingBlob(recording: Recording): Promise<Blob> {
   );
 }
 
-export async function saveMinutes(record: MinutesRecord): Promise<void> {
+export class TextConflict extends Error {
+  constructor() {
+    super('text changed or removed');
+  }
+}
+
+export async function saveMinutes(record: MinutesRecord, expected?: string): Promise<void> {
   const tx = (await db()).transaction(['meetings', 'minutes'], 'readwrite');
   if (!(await tx.objectStore('meetings').get(record.meetingId))) {
     await tx.done;
     throw new Error('meeting not found');
   }
-  await tx.objectStore('minutes').put(record);
-  await tx.done;
+  const store = tx.objectStore('minutes');
+  const current = await store.get(record.id);
+  if (expected === undefined) {
+    if (current) {
+      // Retrying an identical creation is safe. Never replace another version.
+      if (
+        current.meetingId !== record.meetingId ||
+        current.markdownContent !== record.markdownContent ||
+        current.createdAt !== record.createdAt ||
+        current.style !== record.style ||
+        current.targetLanguage !== record.targetLanguage ||
+        current.action !== record.action
+      )
+        throw new TextConflict();
+      await tx.done;
+      return;
+    }
+    await Promise.all([store.add(record), tx.done]);
+  } else {
+    if (
+      !current ||
+      current.meetingId !== record.meetingId ||
+      (current.markdownContent !== expected && current.markdownContent !== record.markdownContent)
+    )
+      throw new TextConflict();
+    await Promise.all([
+      store.put({ ...current, markdownContent: record.markdownContent }),
+      tx.done,
+    ]);
+  }
   notifyMeetingContentChanged();
 }
 export async function listMinutes(meetingId: string): Promise<MinutesRecord[]> {
@@ -367,6 +455,21 @@ export async function listSegments(meetingId: string): Promise<TranscriptSegment
     database.getAllFromIndex('segments', 'by-meeting', meetingId),
     database.getAllFromIndex('recordings', 'by-meeting', meetingId),
   ]);
+  return sortSegments(segments, recordings);
+}
+
+export async function readMinutesSource(meetingId: string) {
+  const tx = (await db()).transaction(['meetings', 'segments', 'recordings']);
+  const [row, segments, recordings] = await Promise.all([
+    tx.objectStore('meetings').get(meetingId),
+    tx.objectStore('segments').index('by-meeting').getAll(meetingId),
+    tx.objectStore('recordings').index('by-meeting').getAll(meetingId),
+    tx.done,
+  ]);
+  return { latest: row && normalizeMeetings([row])[0], items: sortSegments(segments, recordings) };
+}
+
+function sortSegments(segments: TranscriptSegment[], recordings: Recording[]) {
   const starts = new Map(recordings.map((recording) => [recording.id, recording.createdAt]));
   return segments.sort(
     (a, b) =>
@@ -396,11 +499,22 @@ export async function updateSegmentTranslation(
   return canUpdate;
 }
 
-export async function updateSegmentText(id: string, text: string): Promise<void> {
+export async function updateSegmentText(
+  id: string,
+  text: string,
+  expected?: { meetingId: string; text: string },
+): Promise<void> {
   const database = await db();
   const tx = database.transaction('segments', 'readwrite');
   const segment = await tx.store.get(id);
-  const changed = segment && segment.text !== text;
+  if (
+    !segment ||
+    (expected &&
+      (expected.meetingId !== segment.meetingId ||
+        (segment.text !== expected.text && segment.text !== text)))
+  )
+    throw new TextConflict();
+  const changed = segment.text !== text;
   if (changed)
     await tx.store.put({ ...segment, text, translation: undefined, translationIsFinal: undefined });
   await tx.done;
@@ -411,7 +525,8 @@ const archiveStores = ['meetings', 'recordings', 'audioChunks', 'segments', 'min
 
 export async function importLegacyWorkspace(
   userId: string,
-  olderMeetings: Meeting[] = [],
+  olderMeetings: unknown[] = [],
+  onSkipped?: (count: number) => void,
 ): Promise<Meeting[]> {
   const targetName = `polymeet-u-${userId}`;
   if (currentDbName !== targetName) throw new Error('登入帳號已變更，請重新開啟工作區。');
@@ -425,8 +540,8 @@ export async function importLegacyWorkspace(
       await claim.done;
       throw new Error('這個瀏覽器的舊版資料已綁定其他帳號。');
     }
-    const hasLegacyData =
-      olderMeetings.length > 0 || (await claim.objectStore('meetings').count()) > 0;
+    const older = normalizeMeetings(olderMeetings, onSkipped);
+    const hasLegacyData = older.length > 0 || (await claim.objectStore('meetings').count()) > 0;
     if (currentDbName !== targetName) {
       await claim.done;
       throw new Error('登入帳號已變更，請重新開啟工作區。');
@@ -446,7 +561,7 @@ export async function importLegacyWorkspace(
     ]);
     if (currentDbName !== targetName) throw new Error('登入帳號已變更，請重新開啟工作區。');
     const candidates = new Map(
-      [...olderMeetings, ...meetings].map((meeting) => [meeting.id, meeting]),
+      [...older, ...normalizeMeetings(meetings, onSkipped)].map((meeting) => [meeting.id, meeting]),
     );
     const tx = target.transaction(archiveStores, 'readwrite');
     try {
@@ -514,11 +629,14 @@ export async function exportMeetingArchive({
   ]);
   if (meetingId !== undefined && meetings.length === 0) throw new Error('找不到要備份的會議。');
 
-  const meetingIds = new Set(meetings.map(({ id }) => id));
+  const validated = normalizeMeetings(meetings);
+  if (validated.length !== meetings.length)
+    throw new Error('部分會議格式不符，請逐場備份可讀取的會議。');
+  const meetingIds = new Set(validated.map(({ id }) => id));
   const savedRecordings = recordings.filter((item) => meetingIds.has(item.meetingId));
   const recordingOwners = new Map(savedRecordings.map(({ id, meetingId }) => [id, meetingId]));
   return buildMeetingArchive({
-    meetings,
+    meetings: validated,
     recordings: savedRecordings,
     segments: segments
       .filter((item) => meetingIds.has(item.meetingId))
@@ -613,7 +731,41 @@ export async function renameSegmentSpeaker(
   return matches.map((item) => item.id);
 }
 
+export class RecordingDeletedError extends Error {}
+export class RecordingActiveError extends Error {}
+
+// Shared locks allow simultaneous recordings but exclude deletion until all writes finish.
+// Browsers automatically release a document's locks when its tab closes.
+function recordingLock(meetingId: string) {
+  return JSON.stringify([currentDbName, 'recording', meetingId]);
+}
+
+export async function holdRecordingLock(meetingId: string): Promise<() => void> {
+  if (!globalThis.navigator?.locks) return () => {};
+  return new Promise((resolve, reject) => {
+    navigator.locks
+      .request(
+        recordingLock(meetingId),
+        { mode: 'shared' },
+        () => new Promise<void>((release) => resolve(release)),
+      )
+      .catch(reject);
+  });
+}
+
 export async function deleteMeeting(meetingId: string): Promise<void> {
+  if (!globalThis.navigator?.locks) return deleteMeetingData(meetingId);
+  return navigator.locks.request(
+    recordingLock(meetingId),
+    { mode: 'exclusive', ifAvailable: true },
+    async (lock) => {
+      if (!lock) throw new RecordingActiveError();
+      await deleteMeetingData(meetingId);
+    },
+  );
+}
+
+async function deleteMeetingData(meetingId: string): Promise<void> {
   const tx = (await db()).transaction(
     ['meetings', 'recordings', 'audioChunks', 'segments', 'minutes'],
     'readwrite',

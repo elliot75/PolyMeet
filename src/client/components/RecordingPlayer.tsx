@@ -10,11 +10,13 @@ export const RecordingPlayer = memo(function RecordingPlayer({
   hasAudio,
   disabled,
   onTranscribe,
+  onDuration,
 }: {
   recording: Recording;
   hasAudio: boolean | null | undefined;
   disabled: boolean;
   onTranscribe: (recording: Recording) => void;
+  onDuration: (id: string, duration: number) => void;
 }) {
   const { t, locale } = useI18n();
   const [url, setUrl] = useState<string | null>(null);
@@ -66,6 +68,15 @@ export const RecordingPlayer = memo(function RecordingPlayer({
                 id={`audio-${recording.id}`}
                 controls
                 preload="metadata"
+                onDurationChange={(event) => {
+                  const duration = event.currentTarget.duration;
+                  if (
+                    recording.durationSeconds === undefined &&
+                    Number.isFinite(duration) &&
+                    duration > 0
+                  )
+                    onDuration(recording.id, duration);
+                }}
                 src={url ?? undefined}
               />
               {url && (

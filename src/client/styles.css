@@ -1035,6 +1035,18 @@ dialog select {
   margin: 12px 0 0;
 }
 
+.admin-load-error {
+  position: fixed;
+  z-index: 20;
+  top: 0;
+  right: 12px;
+  max-width: calc(100vw - 24px);
+  background: var(--panel);
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
 .global-error {
   padding: 12px clamp(16px, 3vw, 40px) 0;
 }

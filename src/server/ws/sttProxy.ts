@@ -3,12 +3,12 @@ import type { IncomingMessage, Server } from 'node:http';
 import type { SttStart, SttServerEvent } from '../../shared/protocol';
 import type { AuthUser, KeySource, UsageMetric } from '../../shared/types';
 import { usesManualCommit } from '../../shared/models';
-import { findModelPricing } from '../../shared/pricing';
+import { usageTitle } from '../../shared/protocol';
 import { getSessionUser, subscribeToAuthChanges } from '../auth';
 import { createEventMapper, geminiConfiguration, openAiConfiguration } from './adapters';
 import { isAllowedOrigin } from '../origin';
 import { resolveWsProviderKey } from '../config';
-import { listModelPricing, recordUsageEvent } from '../usage';
+import { recordUsageEvent } from '../usage';
 
 // 600 ms of PCM16 at 24 kHz exceeds OpenAI's default 500 ms VAD silence threshold.
 const vadTailSilence = Buffer.alloc(24_000 * 2 * 0.6).toString('base64');
@@ -78,8 +78,13 @@ export function attachSttProxy(
     let openaiTotal = 0;
     let openaiUsageSeconds = 0;
     let hasOpenaiUsage = false;
+    let openaiTokensComplete = true;
+    let openaiDurationReported = false;
+    let geminiInputReported = false;
+    let geminiOutputReported = false;
 
     // Gemini Live usage tracking (promptTokenCount is cumulative context; response/candidates is per-turn)
+    let geminiPeakTotal = 0;
     let geminiPeakPromptTokens = 0;
     let geminiPeakAudioInTokens = 0;
     let geminiPeakCachedTokens = 0;
@@ -122,15 +127,8 @@ export function attachSttProxy(
       usageFlushed = true;
       const endedAt = Date.now();
       const durationSeconds = Math.max(0, (endedAt - sessionStartedAt) / 1000);
-      const pricing = findModelPricing(listModelPricing(sessionStartedAt), provider, modelName);
-
       if (provider === 'openai') {
         const billedAudioSeconds = Math.max(audioSeconds, openaiUsageSeconds);
-        const canEstimateByMinute = Boolean(
-          pricing && pricing.perMinute > 0 && billedAudioSeconds > 0,
-        );
-        const pendingReconciliation =
-          !hasOpenaiUsage && billedAudioSeconds > 0 && !canEstimateByMinute;
         return recordUsageEvent({
           id: usageId,
           userId: user.id,
@@ -150,13 +148,11 @@ export function attachSttProxy(
           cachedInputTokens: 0,
           outputTokens: openaiOut,
           totalTokens: openaiTotal || openaiTextIn + openaiAudioIn + openaiOut,
-          estimated: !hasOpenaiUsage && canEstimateByMinute,
-          pendingReconciliation,
+          tokenBreakdownComplete: hasOpenaiUsage && openaiTokensComplete && !openaiDurationReported,
+          durationReported: openaiDurationReported && openaiUsageSeconds >= audioSeconds,
         });
       }
 
-      const canEstimateByMinute = Boolean(pricing && pricing.perMinute > 0 && audioSeconds > 0);
-      const pendingReconciliation = !hasGeminiUsage && audioSeconds > 0 && !canEstimateByMinute;
       const audioInputTokens =
         geminiPeakAudioInTokens > 0 ? geminiPeakAudioInTokens : geminiPeakPromptTokens;
       const textInputTokens = Math.max(0, geminiPeakPromptTokens - audioInputTokens);
@@ -178,9 +174,9 @@ export function attachSttProxy(
         audioInputTokens,
         cachedInputTokens: geminiPeakCachedTokens,
         outputTokens: geminiOutTokens,
-        totalTokens: geminiPeakPromptTokens + geminiOutTokens,
-        estimated: !hasGeminiUsage && canEstimateByMinute,
-        pendingReconciliation,
+        totalTokens: Math.max(geminiPeakTotal, geminiPeakPromptTokens + geminiOutTokens),
+        tokenBreakdownComplete: geminiInputReported && geminiOutputReported,
+        durationReported: false,
       });
     };
 
@@ -255,8 +251,7 @@ export function attachSttProxy(
           (data.apiKey !== undefined && typeof data.apiKey !== 'string') ||
           (data.meetingId !== undefined &&
             (typeof data.meetingId !== 'string' || data.meetingId.length > 120)) ||
-          (data.meetingTitle !== undefined &&
-            (typeof data.meetingTitle !== 'string' || data.meetingTitle.length > 200)) ||
+          (data.meetingTitle !== undefined && typeof data.meetingTitle !== 'string') ||
           (data.recordingId !== undefined &&
             (typeof data.recordingId !== 'string' || data.recordingId.length > 120)) ||
           (data.usageSessionId !== undefined &&
@@ -285,7 +280,7 @@ export function attachSttProxy(
         modelName = start.model;
         sampleRate = start.sampleRate;
         meetingId = start.meetingId?.trim() || undefined;
-        meetingTitle = start.meetingTitle?.trim() || undefined;
+        meetingTitle = usageTitle(start.meetingTitle);
         usageSessionId = start.usageSessionId?.trim() || undefined;
         sessionStartedAt = Date.now();
 
@@ -343,8 +338,18 @@ export function attachSttProxy(
             parsed.usage &&
             typeof parsed.usage === 'object'
           ) {
-            hasOpenaiUsage = true;
             if (parsed.usage.type === 'tokens') {
+              openaiTokensComplete &&=
+                Number.isFinite(parsed.usage.input_tokens) &&
+                Number.isFinite(parsed.usage.output_tokens);
+              if (
+                [
+                  parsed.usage.input_tokens,
+                  parsed.usage.output_tokens,
+                  parsed.usage.total_tokens,
+                ].some(Number.isFinite)
+              )
+                hasOpenaiUsage = true;
               const totalIn = Number(parsed.usage.input_tokens) || 0;
               const explicitAudio = Number(parsed.usage.input_token_details?.audio_tokens) || 0;
               const explicitText = Number(parsed.usage.input_token_details?.text_tokens) || 0;
@@ -362,6 +367,8 @@ export function attachSttProxy(
               typeof parsed.usage.seconds === 'number' &&
               Number.isFinite(parsed.usage.seconds)
             ) {
+              hasOpenaiUsage = true;
+              openaiDurationReported = true;
               openaiUsageSeconds += Math.max(0, parsed.usage.seconds);
             }
           }
@@ -371,8 +378,8 @@ export function attachSttProxy(
             parsed.usageMetadata &&
             typeof parsed.usageMetadata === 'object'
           ) {
-            hasGeminiUsage = true;
             const meta = parsed.usageMetadata as {
+              totalTokenCount?: number;
               promptTokenCount?: number;
               cachedContentTokenCount?: number;
               responseTokenCount?: number;
@@ -380,6 +387,20 @@ export function attachSttProxy(
               thoughtsTokenCount?: number;
               promptTokensDetails?: Array<{ modality?: string; tokenCount?: number }>;
             };
+            if (
+              [
+                meta.promptTokenCount,
+                meta.candidatesTokenCount,
+                meta.responseTokenCount,
+                meta.totalTokenCount,
+              ].some(Number.isFinite)
+            )
+              hasGeminiUsage = true;
+            geminiInputReported ||= Number.isFinite(meta.promptTokenCount);
+            geminiOutputReported ||= Number.isFinite(
+              meta.responseTokenCount ?? meta.candidatesTokenCount,
+            );
+            geminiPeakTotal = Math.max(geminiPeakTotal, Number(meta.totalTokenCount) || 0);
             const prompt = Number(meta.promptTokenCount) || 0;
             if (prompt > geminiPeakPromptTokens) geminiPeakPromptTokens = prompt;
             const cached = Number(meta.cachedContentTokenCount) || 0;

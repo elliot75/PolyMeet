@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  clearSessionSettings,
   defaults,
   loadSettings,
   saveSettings,
@@ -27,6 +28,18 @@ describe('settings persistence', () => {
     vi.stubGlobal('localStorage', memoryStorage());
     vi.stubGlobal('sessionStorage', memoryStorage());
     setSettingsNamespace(null);
+  });
+  it('clears only the logging-out account before the workspace is bound', () => {
+    setSettingsNamespace('old');
+    saveSettings({ ...defaults, openaiKey: 'remembered', rememberKeys: true });
+    sessionStorage.setItem('polymeet-settings:old', '{}');
+    setSettingsNamespace(null);
+    saveSettings({ ...defaults, openaiKey: 'temporary' });
+    clearSessionSettings('old');
+    expect(sessionStorage.getItem('polymeet-settings:old')).toBeNull();
+    expect(loadSettings().openaiKey).toBe('temporary');
+    setSettingsNamespace('old');
+    expect(loadSettings().openaiKey).toBe('remembered');
   });
   it('uses the new model configuration for an account without saved settings', () => {
     setSettingsNamespace('other-account');

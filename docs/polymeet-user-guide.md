@@ -42,8 +42,11 @@
 1. 從側邊欄開啟「資料備份」。選擇當前會議或全部會議的匯出範圍，需要保留音訊時，確認勾選「包含錄音音檔」，再按「下載備份」並妥善保存 .polymeet 檔。
 2. 換裝置或瀏覽器時，登入目標帳號，再到「匯入備份」選取之前下載的檔案並按「匯入會議」。會議會以新副本加入工作區。逐字稿、紀錄和錄音平時保存在目前的瀏覽器工作區。轉錄、翻譯與 AI 紀錄會把相關音訊或文字傳送到所選供應商。
 
+3. 清單上限為 128 MiB，音檔本體另計。超限時請逐場匯出。即使只做本機錄音，伺服器仍保存會議名稱和錄音時段。工作區備份及刪除不涵蓋伺服器帳務資料。若登出未完成，請重試登出。
+
 ### 8. 常見狀況
 
+- **分頁編輯衝突**：AI 紀錄按「儲存為版本」，逐字稿按「另存逐字稿草稿」。若預覽載入失敗，可繼續編輯純文字。
 - **收不到音訊**：檢查網址、瀏覽器權限、麥克風和分頁分享。從其他裝置開啟時，請使用瀏覽器信任的 HTTPS 網址。
 - **逐字稿或譯文延遲**：先確認即時轉錄已連線。停頓若持續有背景音，提交可能較慢。若原文已定稿，請確認翻譯服務與金鑰；錄音結束後可補齊未譯段落。
 - **即時轉錄中斷**：讓錄音完成並保存，再用「轉錄此錄音」補轉。關閉頁面前確認錄音已保存，有重要資料時先備份。
@@ -84,8 +87,11 @@
 1. 从侧边栏打开「数据备份」。选择当前会议或全部会议作为导出范围，如需保留声音，确认已勾选包含录音文件，再点击「下载备份」并妥善保存 .polymeet 文件。
 2. 更换设备或浏览器时，登录目标账号，在「导入备份」选择之前下载的文件并导入会议。会议会作为新副本加入工作区。逐字稿、纪要和录音平时保存在当前浏览器的工作区。转写、翻译及生成 AI 纪要会将相关音频或文字发送给所选服务商。
 
+3. 清单上限为 128 MiB，音频文件本身另计。超限时请逐场导出。即使仅在本地录音，服务器仍保存会议名称和录音时段。工作区备份和删除不涵盖服务器账务数据。如果未完成退出，请重试退出。
+
 ### 8. 常见情况
 
+- **标签页编辑冲突**：AI 会议记录选择“保存为版本”，逐字稿选择“另存逐字稿草稿”。若预览加载失败，可继续编辑纯文本。
 - **采集不到声音**：检查网址、浏览器权限、麦克风和标签页分享。从其他设备打开时，请使用浏览器信任的 HTTPS 网址。
 - **逐字稿或译文延迟**：先确认实时转写已连接。停顿期间如果持续有背景声，提交可能较慢。如果原文已定稿，请检查翻译服务与密钥；录音结束后可以补齐未译段落。
 - **实时转写中断**：完成并保存录音，再通过「转写此录音」补转。关闭页面前确认录音已经保存，重要资料应先备份。
@@ -126,8 +132,11 @@ Sau khi dừng ghi âm hoặc hoàn thành tác vụ AI có ghi nhận mức s�
 1. Mở **Sao lưu dữ liệu** ở thanh bên. Chọn xuất cuộc họp hiện tại hoặc toàn bộ cuộc họp, bật tùy chọn kèm tệp ghi âm nếu cần, rồi nhấn **Tải bản sao lưu** và lưu tệp .polymeet.
 2. Khi đổi thiết bị hoặc trình duyệt, đăng nhập tài khoản đích và mở **Nhập bản sao lưu**, chọn tệp đã tải và nhập cuộc họp. Cuộc họp được thêm dưới dạng bản sao mới. Bản ghi âm, bản chép lời và biên bản được lưu trong không gian làm việc của trình duyệt hiện tại. Khi bạn dùng chức năng AI, âm thanh hoặc văn bản liên quan được gửi đến nhà cung cấp đã chọn.
 
+3. Danh mục sao lưu tối đa 128 MiB, không tính dữ liệu âm thanh. Nếu vượt giới hạn, hãy xuất từng cuộc họp. Máy chủ lưu tên và thời gian họp ngay cả khi chỉ ghi âm cục bộ. Sao lưu hoặc xóa dữ liệu trong không gian làm việc không ảnh hưởng đến dữ liệu tính phí trên máy chủ. Nếu đăng xuất chưa xong, hãy thử lại.
+
 ### 8. Xử lý sự cố thường gặp
 
+- **Xung đột giữa các thẻ** — Chọn “Lưu thành phiên bản” cho biên bản AI hoặc “Lưu bản nháp riêng” cho bản chép lời. Nếu không tải được bản xem trước, bạn vẫn có thể chỉnh sửa văn bản thuần.
 - **Không có âm thanh**: Kiểm tra địa chỉ trang, quyền trình duyệt, micrô và chia sẻ âm thanh tab. Khi truy cập từ thiết bị khác, dùng địa chỉ HTTPS được trình duyệt tin cậy.
 - **Chép lời hoặc dịch chậm**: Kiểm tra kết nối chép lời. Tiếng nền trong lúc ngừng nói có thể làm chậm việc chốt đoạn. Nếu lời gốc đã hoàn tất, kiểm tra dịch vụ dịch và khóa API. Bạn có thể bổ sung bản dịch sau khi ghi âm.
 - **Chép lời trực tiếp bị gián đoạn**: Hoàn tất và lưu bản ghi, sau đó chọn **Chép lời bản ghi**. Kiểm tra bản ghi đã lưu trước khi đóng trang và sao lưu nội dung quan trọng.
@@ -168,8 +177,11 @@ After stopping a recording or finishing an AI task that records usage, review th
 1. Open **Data backup** from the sidebar. Choose whether to export the current meeting or all meetings, enable the audio option if needed, then select **Download backup** and keep the .polymeet file.
 2. On another device or browser, sign in to the intended account and open **Import backup**, select the saved file, and import the meeting. It is added as a new copy. Recordings, transcripts, and minutes are stored in the current browser workspace. Transcription, translation, and AI minutes send the relevant audio or text to the selected provider.
 
+3. The 128 MiB manifest limit excludes audio bytes. Export meetings individually if needed. The server stores meeting titles and recording intervals even for local recordings. Backing up or deleting workspace data leaves server billing records separate. Retry sign-out if it did not finish.
+
 ### 8. Troubleshooting
 
+- **Conflicting edits across tabs** — Choose “Save as version” for AI minutes or “Save separate transcript draft” for a transcript. If the preview fails to load, you can still edit the plain text.
 - **No audio**: Check the site address, browser permissions, microphone, and tab audio sharing. When connecting from another device, use an HTTPS address trusted by your browser.
 - **Delayed transcript or translation**: Check that live transcription is connected. Background sound during a pause may delay a segment. If the source text is already final, check the translation service and key. You can fill in missing translations after recording.
 - **Interrupted live transcription**: Finish and save the recording, then select **Transcribe recording**. Confirm that the recording has saved before closing the page and back up important meetings.

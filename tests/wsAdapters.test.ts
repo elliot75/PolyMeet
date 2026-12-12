@@ -4,6 +4,7 @@ import {
   openAiConfiguration,
   geminiConfiguration,
 } from '../src/server/ws/adapters';
+import { usageTitle } from '../src/shared/protocol';
 import type { SttStart } from '../src/shared/protocol';
 
 describe('transcription adapters', () => {
@@ -14,6 +15,22 @@ describe('transcription adapters', () => {
     sampleRate: 24000,
     track: 'mic',
   };
+  it('matches VAD audio end offsets to the committed item', () => {
+    const map = createEventMapper({ ...openai, model: 'gpt-4o-transcribe' });
+    map({ type: 'input_audio_buffer.speech_stopped', item_id: 'a', audio_end_ms: 850 });
+    expect(map({ type: 'input_audio_buffer.committed', item_id: 'b' })[0]).not.toHaveProperty(
+      'audioEndMs',
+    );
+    expect(map({ type: 'input_audio_buffer.committed', item_id: 'a' })[0]).toMatchObject({
+      audioEndMs: 850,
+    });
+  });
+  it('limits usage metadata without splitting emoji', () => {
+    expect(usageTitle('a'.repeat(200))).toHaveLength(200);
+    expect(usageTitle('會'.repeat(201))).toHaveLength(200);
+    expect(usageTitle('會'.repeat(199) + '😀')).toEqual('會'.repeat(199));
+    expect(usageTitle('   ')).toBeUndefined();
+  });
   it('disables server VAD for live transcription and aggregates deltas', () => {
     expect(openAiConfiguration(openai).session.audio.input.turn_detection).toBeNull();
     const map = createEventMapper(openai);

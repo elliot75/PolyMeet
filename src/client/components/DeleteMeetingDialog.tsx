@@ -1,3 +1,4 @@
+import { RecordingActiveError } from '../db/meetingDb';
 import { useI18n } from '../i18n/preferences';
 import { useRef, useState, type HTMLAttributes } from 'react';
 import { closeDialogAnimated, isPointerOutsideDialog, openDialogModal } from '../utils/dialog';
@@ -25,8 +26,12 @@ export function DeleteMeetingDialog({
     try {
       await onDelete();
       await closeDialogAnimated(dialog.current);
-    } catch {
-      setError('無法刪除會議，請重試。');
+    } catch (reason) {
+      setError(
+        reason instanceof RecordingActiveError
+          ? '其他分頁正在錄音，請先停止並完成儲存。'
+          : '無法刪除會議，請重試。',
+      );
     } finally {
       setBusy(false);
     }

@@ -1,3 +1,4 @@
+import { usageTitle } from '../../shared/protocol';
 import { workspaceFetch } from './workspaceSession';
 import type { UsageMetric } from '../../shared/types';
 import { headers, model, type Settings } from './settings';
@@ -12,7 +13,12 @@ export async function streamText(
   const response = await workspaceFetch(`/api/${operation}/stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers(settings) },
-    body: JSON.stringify({ provider: settings.provider, model: model(settings), ...params }),
+    body: JSON.stringify({
+      provider: settings.provider,
+      model: model(settings),
+      ...params,
+      meetingTitle: usageTitle(params.meetingTitle),
+    }),
     signal,
   });
   if (!response.ok || !response.body) {

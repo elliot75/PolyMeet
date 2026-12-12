@@ -1,3 +1,4 @@
+import { usageTitle } from '../shared/protocol';
 import { randomUUID } from 'node:crypto';
 import {
   builtinPricingAt,
@@ -132,6 +133,10 @@ export function upsertModelPricing(
   let settledCount = 0;
   db.exec('BEGIN IMMEDIATE');
   try {
+    db.prepare('DELETE FROM disabled_pricing WHERE provider = ? AND model = ?').run(
+      provider,
+      model,
+    );
     db.prepare(
       `INSERT INTO model_pricing (
          provider, model, input_per_1m, audio_input_per_1m,
@@ -172,6 +177,15 @@ export function upsertModelPricing(
     for (const row of unpricedRows) {
       const matched = findModelPricing([saved], provider, row.model);
       if (!matched) continue;
+      // A new rate cannot resolve a missing billing unit.
+      const tokenRate = matched.inputPer1M || matched.audioInputPer1M || matched.outputPer1M;
+      const tokenCounts = row.text_input_tokens + row.audio_input_tokens + row.output_tokens;
+      if (
+        (matched.perMinute || tokenRate) &&
+        !(matched.perMinute && row.audio_seconds) &&
+        !(tokenRate && tokenCounts)
+      )
+        continue;
       const calculated = calculateUsageCost(matched, {
         textInputTokens: row.text_input_tokens,
         audioInputTokens: row.audio_input_tokens,
@@ -195,10 +209,23 @@ export function upsertModelPricing(
 
 export function deleteModelPricing(provider: ProviderId, model: string): boolean {
   const clean = model.trim().replace(/^models\//, '');
-  const result = getDb()
-    .prepare('DELETE FROM model_pricing WHERE provider = ? AND model = ?')
-    .run(provider, clean);
-  return result.changes > 0;
+  const db = getDb();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = db
+      .prepare('DELETE FROM model_pricing WHERE provider = ? AND model = ?')
+      .run(provider, clean);
+    if (result.changes)
+      db.prepare('INSERT OR IGNORE INTO disabled_pricing(provider,model) VALUES (?,?)').run(
+        provider,
+        clean,
+      );
+    db.exec('COMMIT');
+    return result.changes > 0;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 export function getCurrencySettings(): CurrencySettings {
@@ -232,6 +259,9 @@ export function setCurrencySettings(currencyCode: string, exchangeRate: number):
 }
 
 export interface RecordUsageInput {
+  // Preserve missing provider fields before normalization turns them into zeros.
+  tokenBreakdownComplete?: boolean;
+  durationReported?: boolean;
   id?: string;
   pendingReconciliation?: boolean;
   providerReference?: string;
@@ -265,7 +295,7 @@ function cleanMeetingId(raw: string | undefined): string {
 }
 
 function cleanMeetingTitle(raw: string | undefined): string {
-  const trimmed = raw?.trim().slice(0, 200);
+  const trimmed = usageTitle(raw);
   return trimmed || '未命名會議';
 }
 
@@ -306,12 +336,22 @@ export function recordUsageEvent(input: RecordUsageInput): UsageMetric {
     input.usageDate && /^\d{4}-\d{2}-\d{2}$/.test(input.usageDate)
       ? input.usageDate
       : localDateString(startedAt);
-  const estimated = Boolean(input.estimated);
-
   const pricing = findModelPricing(listModelPricing(startedAt), input.provider, model);
+  const hasTokenRate =
+    !!pricing && (pricing.inputPer1M > 0 || pricing.audioInputPer1M > 0 || pricing.outputPer1M > 0);
+  const complete = input.tokenBreakdownComplete !== false && totalTokens === computedTotal;
+  const useMinutes =
+    !!pricing?.perMinute &&
+    (!hasTokenRate || !complete || (computedTotal === 0 && input.tokenBreakdownComplete !== true));
+  const pending =
+    !!input.pendingReconciliation ||
+    (useMinutes ? !audioSeconds && !input.durationReported : !complete);
+  const estimated =
+    !pending &&
+    (input.estimated || (useMinutes && input.durationReported === false && audioSeconds > 0));
   const calculated = calculateUsageCost(pricing, {
-    textInputTokens,
-    audioInputTokens,
+    textInputTokens: useMinutes ? 0 : textInputTokens,
+    audioInputTokens: useMinutes ? 0 : audioInputTokens,
     cachedInputTokens,
     cachedAudioInputTokens:
       input.cachedAudioInputTokens === undefined
@@ -319,8 +359,8 @@ export function recordUsageEvent(input: RecordUsageInput): UsageMetric {
         : nonNegativeInt(input.cachedAudioInputTokens),
     cacheWriteTokens: nonNegativeInt(input.cacheWriteTokens),
     cacheWrite12hTokens: nonNegativeInt(input.cacheWrite12hTokens),
-    outputTokens,
-    audioSeconds,
+    outputTokens: useMinutes ? 0 : outputTokens,
+    audioSeconds: useMinutes ? audioSeconds : 0,
     operation: input.operation,
   });
 
@@ -365,10 +405,10 @@ export function recordUsageEvent(input: RecordUsageInput): UsageMetric {
       cachedInputTokens,
       outputTokens,
       totalTokens,
-      input.pendingReconciliation ? 0 : calculated.costUsd,
+      pending ? 0 : calculated.costUsd,
       estimated ? 1 : 0,
       calculated.pricingMissing ? 1 : 0,
-      input.pendingReconciliation ? 1 : 0,
+      pending ? 1 : 0,
       input.providerReference?.slice(0, 200) || null,
     ) as UsageEventRow | undefined;
 
@@ -922,7 +962,7 @@ function combineIntervals(intervals: UsageInterval[]): UsageInterval[] {
   return combined;
 }
 
-function clipLiveInterval(live: UsageInterval, active: UsageInterval): UsageInterval[] {
+function clipRecordingInterval(live: UsageInterval, active: UsageInterval): UsageInterval[] {
   const start = Math.max(live.start, active.start);
   const end = Math.min(live.end, active.end);
   if (end <= start || active.end <= active.start) return [];
@@ -973,10 +1013,40 @@ function reportEventConditions(filters: UsageFilters) {
 
 export function queryUsageReport(filters: UsageFilters): UsageReportResponse {
   const db = getDb();
-  const { conditions, params, search } = reportEventConditions(filters);
+  const { conditions, params } = reportEventConditions({ userId: filters.userId });
+  const matched = reportEventConditions({ keySource: filters.keySource, search: filters.search });
+  const search = matched.search;
   const restrictKey = Boolean(filters.keySource && filters.keySource !== 'all');
   const { from, to } = reportDateRange(filters);
   const inRange = (date: string) => (!from || date >= from) && (!to || date <= to);
+
+  // Fees belong to the request date. Duration may extend beyond midnight,
+  // including recording time with no corresponding event on the selected day.
+  const timeBounds: number[] = [];
+  const overlap: string[] = [];
+  const dates: string[] = [];
+  if (from) {
+    dates.push('usage_date >= ?');
+    params.push(from);
+    overlap.push('ended_at >= ?');
+    timeBounds.push(new Date(from + 'T00:00:00').getTime());
+  }
+  if (to) {
+    dates.push('usage_date <= ?');
+    params.push(to);
+    overlap.push('started_at < ?');
+    const upper = new Date(to + 'T00:00:00');
+    timeBounds.push(upper.setDate(upper.getDate() + 1));
+  }
+  const overlapSql = overlap.join(' AND ');
+  if (dates.length) {
+    conditions.push(`(e.user_id,e.meeting_id,e.usage_session_id) IN (
+      SELECT user_id, meeting_id, usage_session_id FROM usage_events WHERE ${dates.join(' AND ')}
+      UNION SELECT user_id, meeting_id, usage_session_id FROM usage_events WHERE ${overlapSql}
+      UNION SELECT user_id, meeting_id, id FROM usage_sessions WHERE ${overlapSql}
+    )`);
+    params.push(...timeBounds, ...timeBounds);
+  }
 
   type ReportMeeting = {
     user_id: string;
@@ -994,22 +1064,30 @@ export function queryUsageReport(filters: UsageFilters): UsageReportResponse {
       session_ended_at: number | null;
       session_duration_seconds: number | null;
       session_active_intervals: string | null;
+      session_size: number | null;
     };
+  // Count each candidate session once before filtering by source/model. A title
+  // search that retains all its events should also retain the full recording clock.
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const sessionSize =
+    restrictKey || search
+      ? 'COUNT(*) OVER (PARTITION BY e.user_id,e.meeting_id,e.usage_session_id)'
+      : 'NULL';
+  const matches = matched.conditions.length ? `WHERE ${matched.conditions.join(' AND ')}` : '';
   const rows = db
     .prepare(
       `SELECT e.*, u.username, u.display_name, u.allow_server_keys, u.active,
             s.started_at AS session_started_at, s.ended_at AS session_ended_at,
             s.duration_seconds AS session_duration_seconds, s.kind AS session_kind,
             s.active_intervals AS session_active_intervals
-     FROM usage_events e
+     FROM (SELECT e.*, ${sessionSize} AS session_size FROM usage_events e ${where}) e
      JOIN users u ON u.id = e.user_id
      LEFT JOIN usage_sessions s
        ON s.user_id = e.user_id AND s.id = e.usage_session_id AND s.meeting_id = e.meeting_id
-     ${where}
+     ${matches}
      ORDER BY e.started_at DESC`,
     )
-    .all(...params) as unknown as ReportEvent[];
+    .all(...params, ...matched.params) as unknown as ReportEvent[];
 
   const groups = new Map<
     string,
@@ -1068,7 +1146,10 @@ export function queryUsageReport(filters: UsageFilters): UsageReportResponse {
     );
     const overrideDate =
       localDateString(row.started_at) === row.usage_date ? undefined : row.usage_date;
-    if (!restrictKey && !search && (isRecording || savedSeconds > 0)) {
+    if (
+      (row.session_size === null || row.session_size === events.length) &&
+      (isRecording || savedSeconds > 0)
+    ) {
       for (const interval of active) {
         splitUsageInterval(
           overrideDate ? { ...interval, date: overrideDate } : interval,
@@ -1076,13 +1157,11 @@ export function queryUsageReport(filters: UsageFilters): UsageReportResponse {
         );
       }
     } else if (isRecording) {
-      const live = mergedEventIntervals(events.filter((event) => event.operation === 'live_stt'));
-      const other = mergedEventIntervals(events.filter((event) => event.operation !== 'live_stt'));
-      const croppedLive = live.flatMap((interval) =>
-        active.flatMap((recorded) => clipLiveInterval(interval, recorded)),
+      // Report recording time only. Translation can finish during a pause or after stop.
+      const clipped = mergedEventIntervals(events).flatMap((interval) =>
+        active.flatMap((recorded) => clipRecordingInterval(interval, recorded)),
       );
-      for (const interval of combineIntervals([...croppedLive, ...other]))
-        splitUsageInterval(interval, reportDay);
+      for (const interval of combineIntervals(clipped)) splitUsageInterval(interval, reportDay);
     } else {
       for (const interval of mergedEventIntervals(events)) splitUsageInterval(interval, reportDay);
     }
@@ -1095,14 +1174,21 @@ export function queryUsageReport(filters: UsageFilters): UsageReportResponse {
         `SELECT s.*, u.username, u.display_name, u.allow_server_keys, u.active
        FROM usage_sessions s JOIN users u ON u.id = s.user_id
        WHERE s.user_id = ? AND s.kind = 'recording'
+         ${overlapSql ? 'AND ' + overlapSql : ''}
          AND (? IS NULL OR LOWER(s.meeting_title) LIKE ? OR LOWER(u.username) LIKE ? OR LOWER(u.display_name) LIKE ?)
          AND NOT EXISTS (
            SELECT 1 FROM usage_events e
            WHERE e.user_id = s.user_id AND e.meeting_id = s.meeting_id AND e.usage_session_id = s.id
          )`,
       )
-      .all(filters.userId, pattern, pattern, pattern, pattern) as unknown as (UsageSessionRow &
-      ReportMeeting)[];
+      .all(
+        filters.userId,
+        ...timeBounds,
+        pattern,
+        pattern,
+        pattern,
+        pattern,
+      ) as unknown as (UsageSessionRow & ReportMeeting)[];
     for (const row of localRows) {
       const intervals = recordingIntervals(
         row.started_at,
@@ -1344,7 +1430,9 @@ export function buildUsageCsv(report: UsageReportResponse, mode: 'detail' | 'acc
           model?.outputTokens ?? 0,
           model?.totalTokens ?? 0,
           model?.pendingCalls ?? 0,
-          model?.pricingMissing ? '未設定費率' : '',
+          [model?.pricingMissing && '未設定費率', model?.estimated && '依時長估算']
+            .filter(Boolean)
+            .join('、'),
           (model?.costUsd ?? 0).toFixed(6),
           ...(hasSecondary ? [formatSecondary(model?.costUsd ?? 0)] : []),
         ];

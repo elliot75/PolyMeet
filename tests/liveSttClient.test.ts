@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SegmentTimeline } from '../src/client/audio/segmentTimeline';
 import { LiveSttClient } from '../src/client/audio/liveSttClient';
 
 class FakeSocket {
@@ -240,6 +241,34 @@ describe('live audio replay boundaries', () => {
     return { client, events, socket: open(0), open };
   }
 
+  it.each(['gemini', 'openai'] as const)(
+    'keeps a subsequent unfinalized turn when the first final is delayed (%s)',
+    async (provider) => {
+      const { client, socket, open } = openClient(provider);
+      const make = (n: number) =>
+        new Uint8Array(provider === 'gemini' ? 3200 : 4800).fill(n).buffer;
+      client.audio(make(1), 0.1, true);
+      client.noteSpeechStart();
+      for (let i = 0; i < 7; i++) client.audio(make(0), 0);
+      client.commit();
+      client.audio(make(2), 0.1, true);
+      client.noteSpeechStart();
+      if (provider === 'gemini') {
+        for (let i = 0; i < 7; i++) client.audio(make(0), 0);
+        client.commit();
+      } else socket.message({ type: 'transcript.committed', segmentId: 'a' });
+      socket.message({ type: 'transcript.final', segmentId: 'a', track: 'mic', text: 'A' });
+      socket.close();
+      await vi.advanceTimersByTimeAsync(1000);
+      const next = open(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      const count = next.sent.filter(
+        (m) => m.type === 'audio.chunk' && atob(m.pcm16Base64).charCodeAt(0) === 2,
+      ).length;
+      client.stop();
+      expect(count).toBe(1);
+    },
+  );
   it('does not report buffer loss while a connected server VAD track is silent', () => {
     const { client, events } = openClient('openai');
     const silence = new Uint8Array(4800).buffer;
@@ -273,7 +302,8 @@ describe('live audio replay boundaries', () => {
         frames
           .filter(({ type }) => type === 'audio.chunk')
           .map(({ pcm16Base64 }) => atob(pcm16Base64).charCodeAt(0)),
-      ).toEqual([3]);
+        // In the absence of an offset the second batch could still be pending.
+      ).toEqual(audioEndMs === undefined ? [2, 3] : [3]);
       client.stop();
     },
   );
@@ -401,7 +431,7 @@ describe('speech finalization', () => {
     expect(events.mock.calls.some(([ev]) => ev.code === 'audio_buffer_full')).toBe(false);
 
     // Finalize the first turn, then leave a newer utterance pending across reconnect.
-    first.message({ type: 'transcript.committed', segmentId: 'turn-1' });
+    first.message({ type: 'transcript.committed', segmentId: 'turn-1', audioEndMs: 1 });
     first.message({ type: 'transcript.final', segmentId: 'turn-1', track: 'mic', text: 'done' });
     client.audio(new Uint8Array([77, 88]).buffer, 0.1, true);
     first.close();
@@ -440,4 +470,41 @@ describe('speech finalization', () => {
     expect(await settled).toBe(true);
     client.stop();
   });
+});
+
+it('keeps chronological starts if two OpenAI finals have no earlier deltas and arrive in reverse order', () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('window', { setTimeout, clearTimeout });
+  vi.stubGlobal('location', { protocol: 'http:', host: 'localhost:5173' });
+  vi.stubGlobal('WebSocket', FakeSocket);
+  const model = 'gpt-live-transcribe';
+  const timeline = new SegmentTimeline();
+  const starts: Record<string, number> = {};
+  const client = new LiveSttClient(
+    { type: 'session.start', provider: 'openai', model, sampleRate: 24000, track: 'mic' },
+    (event) => {
+      if (event.type === 'transcript.interim' || event.type === 'transcript.committed')
+        timeline.identify(event.segmentId, 'mic', 8000);
+      if (event.type === 'transcript.final')
+        starts[event.text] = timeline.finish(event.segmentId, event.track, 8000).startedAtMs;
+    },
+  );
+  client.connect();
+  const ws = FakeSocket.instances[0];
+  ws.open();
+  ws.message({ type: 'session.ready', provider: 'openai', model });
+  for (const [id, time] of [
+    ['A', 1000],
+    ['B', 4000],
+  ] as const) {
+    timeline.noteSpeech('mic', time);
+    client.audio(new Uint8Array(4800).buffer, 0.5, true);
+    client.noteSpeechStart();
+    client.commit();
+    ws.message({ type: 'transcript.committed', segmentId: id });
+  }
+  for (const id of ['B', 'A'])
+    ws.message({ type: 'transcript.final', segmentId: id, track: 'mic', text: id });
+  client.stop();
+  expect(starts).toEqual({ A: 1000, B: 4000 });
 });

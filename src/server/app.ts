@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { WORKSPACE_ACCOUNT_HEADER, WORKSPACE_SESSION_HEADER } from '../shared/protocol';
+import { usageTitle, WORKSPACE_ACCOUNT_HEADER, WORKSPACE_SESSION_HEADER } from '../shared/protocol';
 import { gpt6LunaModel, lunaReasoningEfforts } from '../shared/models';
 import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
@@ -42,7 +42,12 @@ import {
   transcriptSchema,
 } from './providers/transcription';
 import { isAllowedOrigin } from './origin';
-import { languageInstruction, scriptConverter, streamConvertedText } from './language';
+import {
+  convertMarkdown,
+  languageInstruction,
+  scriptConverter,
+  streamConvertedText,
+} from './language';
 import {
   buildUnsettledUsageCsv,
   buildUsageCsv,
@@ -391,7 +396,7 @@ app.post(
     if (!resolved) return c.json({ error: 'missing_api_key' }, 401);
 
     const meetingId = parseOptionalString(data.meetingId, 120);
-    const meetingTitle = parseOptionalString(data.meetingTitle, 200);
+    const meetingTitle = usageTitle(data.meetingTitle);
     const usageSessionId = parseOptionalString(data.usageSessionId, 120);
     const targetLanguage = data.targetLanguage.trim();
     const sourceLanguage =
@@ -491,8 +496,7 @@ app.post(
           reasoningEffort,
         );
         // Stream the draft immediately and normalize the complete text after generation.
-        const correctDraft =
-          operation === 'translate' && data.streamDraft === '1' ? convert : undefined;
+        const correctDraft = data.streamDraft === '1' ? convert : undefined;
         const output =
           convert && !correctDraft ? streamConvertedText(chunks, convert, operation) : chunks;
         let draft = '';
@@ -505,7 +509,8 @@ app.post(
           }
         }
         if (correctDraft && !clientGone()) {
-          const corrected = correctDraft(draft);
+          const corrected =
+            operation === 'minutes' ? convertMarkdown(draft, correctDraft) : correctDraft(draft);
           if (corrected !== draft) finalText = corrected;
         }
       } catch (error) {
@@ -533,6 +538,7 @@ app.post(
               cacheWrite12hTokens: textUsage?.cacheWrite12hTokens,
               outputTokens: textUsage?.outputTokens,
               totalTokens: textUsage?.totalTokens,
+              tokenBreakdownComplete: textUsage?.tokenBreakdownComplete,
               pendingReconciliation: !textUsage,
               providerReference: reference,
             });
@@ -577,7 +583,7 @@ app.post(
       model = form.get('model'),
       file = form.get('file');
     const meetingId = parseOptionalString(form.get('meetingId'), 120);
-    const meetingTitle = parseOptionalString(form.get('meetingTitle'), 200);
+    const meetingTitle = usageTitle(form.get('meetingTitle'));
     const usageSessionId = parseOptionalString(form.get('usageSessionId'), 120);
     const rawAudioSeconds = Number(form.get('audioSeconds') || 0);
     const formAudioSeconds =
@@ -641,12 +647,18 @@ app.post(
           { signal: c.req.raw.signal },
         );
         reference = providerReference(result);
-        const transcript = parseOpenAITranscript(result);
+        let transcript: ReturnType<typeof parseOpenAITranscript> | undefined;
+        try {
+          transcript = parseOpenAITranscript(result);
+        } catch {
+          // The provider can bill a request even if the transcript is unusable.
+        }
         const endedAt = Date.now();
         let textInputTokens = 0;
         let audioInputTokens = 0;
         let outputTokens = 0;
         let totalTokens = 0;
+        let tokenBreakdownComplete = false;
         let providerAudioSeconds: number | undefined;
         let audioSeconds = formAudioSeconds;
         if (result && typeof result === 'object') {
@@ -669,6 +681,8 @@ app.post(
             providerAudioSeconds = raw.duration;
           }
           if (raw.usage?.type === 'tokens') {
+            tokenBreakdownComplete =
+              Number.isFinite(raw.usage.input_tokens) && Number.isFinite(raw.usage.output_tokens);
             const totalIn = Number(raw.usage.input_tokens) || 0;
             const explicitAudio = Number(raw.usage.input_token_details?.audio_tokens) || 0;
             const explicitText = Number(raw.usage.input_token_details?.text_tokens) || 0;
@@ -691,6 +705,7 @@ app.post(
         }
         if (
           providerAudioSeconds === undefined &&
+          transcript &&
           'segments' in transcript &&
           transcript.segments.length
         ) {
@@ -709,10 +724,10 @@ app.post(
           audioInputTokens,
           outputTokens,
           totalTokens,
-          estimated: totalTokens === 0 && providerAudioSeconds === undefined && audioSeconds > 0,
-          pendingReconciliation:
-            totalTokens === 0 && providerAudioSeconds === undefined && audioSeconds === 0,
+          tokenBreakdownComplete,
+          durationReported: providerAudioSeconds !== undefined,
         });
+        if (!transcript) return c.json({ error: 'provider_request_failed', usage }, 502);
         return c.json(
           'segments' in transcript
             ? {
@@ -771,6 +786,8 @@ app.post(
         });
         reference = providerReference(result);
         geminiUsage = result.usageMetadata;
+        if (result.candidates?.[0]?.finishReason !== 'STOP')
+          throw new Error('Incomplete transcription');
         segments = parseTimedTranscript(result.text || '').map(({ languageCode, ...segment }) => ({
           ...segment,
           text: convert(segment.text, languageCode),
@@ -788,7 +805,8 @@ app.post(
         else cleanupWarning = true;
       }
       if (authFailed) return c.json({ error: 'auth_failed', cleanupWarning }, 401);
-      if (failed) return c.json({ error: 'provider_request_failed', cleanupWarning }, 502);
+      if (failed && !geminiUsage)
+        return c.json({ error: 'provider_request_failed', cleanupWarning }, 502);
 
       const endedAt = Date.now();
       let audioSeconds = formAudioSeconds;
@@ -827,9 +845,13 @@ app.post(
         cachedAudioInputTokens,
         outputTokens,
         totalTokens,
-        pendingReconciliation: !geminiUsage,
+        tokenBreakdownComplete:
+          Number.isFinite(geminiUsage?.promptTokenCount) &&
+          Number.isFinite(geminiUsage?.candidatesTokenCount),
+        durationReported: false,
       });
 
+      if (failed) return c.json({ error: 'provider_request_failed', cleanupWarning, usage }, 502);
       return c.json({ segments, cleanupWarning, usage });
     } catch (error) {
       providerRejected = isProviderRejection(error);
@@ -888,7 +910,7 @@ app.post(
     if (!data) return c.json({ error: 'invalid_request' }, 400);
     const usageSessionId = parseOptionalString(data.usageSessionId, 120);
     const meetingId = parseOptionalString(data.meetingId, 120);
-    const meetingTitle = parseOptionalString(data.meetingTitle, 200) ?? '未命名會議';
+    const meetingTitle = usageTitle(data.meetingTitle) ?? '未命名會議';
     const kind = String(data.kind ?? '');
     const validKinds: readonly UsageSessionKind[] = [
       'recording',

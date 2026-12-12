@@ -87,12 +87,21 @@ export async function* streamConvertedText(
   mode: 'translate' | 'minutes',
 ): AsyncGenerator<string> {
   let buffered = '';
+  let nextParse = 0;
   const apply = mode === 'minutes' ? (value: string) => convertMarkdown(value, convert) : convert;
   const findOffset = mode === 'minutes' ? findMinutesFlushOffset : findTranslateFlushOffset;
   for await (const chunk of source) {
     if (!chunk) continue;
     buffered += chunk;
+    // Legacy clients require fully converted Markdown. Avoid reparsing a
+    // growing container for every token when no safe boundary is available.
+    if (mode === 'minutes' && buffered.length < nextParse) continue;
+    if (mode === 'minutes' && !/\n[ \t]*\r?\n/.test(buffered)) {
+      nextParse = buffered.length * 2;
+      continue;
+    }
     const cut = findOffset(buffered);
+    nextParse = cut ? 0 : Math.max(1, buffered.length * 2);
     if (cut > 0) {
       const ready = buffered.slice(0, cut);
       buffered = buffered.slice(cut);

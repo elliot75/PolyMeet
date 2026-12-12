@@ -49,6 +49,7 @@ export function createEventMapper(start: SttStart) {
     scriptConverter(start.languageHints || [], true) ||
     ((text: string, _language?: string) => text);
   let geminiId = randomUUID();
+  const speechEnds = new Map<string, number>();
   const partial = new Map<string, string>();
   const setPartial = (id: string, text: string) => {
     if (!partial.has(id) && partial.size >= 200) {
@@ -60,8 +61,24 @@ export function createEventMapper(start: SttStart) {
   return (data: Record<string, any>): SttServerEvent[] => {
     const events: SttServerEvent[] = [];
     if (start.provider === 'openai') {
-      if (data.type === 'input_audio_buffer.committed' && typeof data.item_id === 'string')
-        events.push({ type: 'transcript.committed', segmentId: data.item_id });
+      if (
+        data.type === 'input_audio_buffer.speech_stopped' &&
+        typeof data.item_id === 'string' &&
+        Number.isFinite(data.audio_end_ms) &&
+        data.audio_end_ms > 0
+      ) {
+        if (speechEnds.size >= 200) speechEnds.delete(speechEnds.keys().next().value!);
+        speechEnds.set(data.item_id, data.audio_end_ms);
+      }
+      if (data.type === 'input_audio_buffer.committed' && typeof data.item_id === 'string') {
+        const audioEndMs = speechEnds.get(data.item_id);
+        speechEnds.delete(data.item_id);
+        events.push({
+          type: 'transcript.committed',
+          segmentId: data.item_id,
+          ...(audioEndMs !== undefined ? { audioEndMs } : {}),
+        });
+      }
       if (data.type === 'session.updated')
         events.push({ type: 'session.ready', provider: start.provider, model: start.model });
       if (

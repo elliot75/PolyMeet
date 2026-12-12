@@ -2,6 +2,16 @@ import type { AudioTrackRole, ProviderId, UsageMetric } from './types';
 export const WORKSPACE_ACCOUNT_HEADER = 'X-PolyMeet-Account';
 export const WORKSPACE_SESSION_HEADER = 'X-PolyMeet-Session-State';
 
+export function usageTitle(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  return (
+    value
+      .trim()
+      .slice(0, 200)
+      .replace(/[\uD800-\uDBFF]$/, '') || undefined
+  );
+}
+
 export type SttStart = {
   type: 'session.start';
   provider: ProviderId;
@@ -32,7 +42,7 @@ export type SttServerEvent =
       failed?: true;
       audioEndMs?: number;
     }
-  | { type: 'transcript.committed'; segmentId: string }
+  | { type: 'transcript.committed'; segmentId: string; track?: AudioTrackRole; audioEndMs?: number }
   | {
       type: 'session.reconnecting';
       reason: string;

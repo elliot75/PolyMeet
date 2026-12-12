@@ -174,7 +174,8 @@ describe('websocket setup and recovery', () => {
   });
 
   async function startSession() {
-    const setup = once(fake, 'connection').then(async ([upstream]: [WebSocket]) => {
+    const setup = once(fake, 'connection').then(async ([socket]) => {
+      const upstream: WebSocket = socket;
       const [payload] = await once(upstream, 'message');
       expect(JSON.parse(payload.toString())).toMatchObject({ type: 'session.update' });
       return upstream;
@@ -517,7 +518,11 @@ describe('Gemini websocket transcription', () => {
     );
     expect(JSON.parse((await ready)[0].toString())).toMatchObject({ type: 'session.ready' });
     const events = on(socket, 'message', { close: ['close'] });
-    const nextEvent = async () => JSON.parse((await events.next()).value[0].toString());
+    const nextEvent = async () => {
+      const result = await events.next();
+      if (result.done) throw new Error('socket closed before event');
+      return JSON.parse(result.value[0].toString());
+    };
     socket.send(JSON.stringify({ type: 'audio.chunk', pcm16Base64: 'AQI=' }));
     socket.send(JSON.stringify({ type: 'audio.commit' }));
     expect(await nextEvent()).toMatchObject({
